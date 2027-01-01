@@ -41,4 +41,4 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not upload Meshway deployment files.' }
 & ssh @sshArgs $remote "bash $target/deploy/install.sh"
 if ($LASTEXITCODE -ne 0) { throw 'Remote installation failed. Check the Meshway service status before retrying.' }
 
-Write-Host 'Meshway control deployed. Open https://de.ikunhome.dpdns.org:9443 and sign in as admin/admin, then change the temporary password.'
+Write-Host 'Meshway control deployed. Open https://de.ikunhome.dpdns.org:9443 and sign in as admin with the one-time password in /etc/meshway/bootstrap.env, then change it immediately.'

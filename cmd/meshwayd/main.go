@@ -21,34 +21,30 @@ func main() {
 		log.Fatal("open state database")
 	}
 	defer store.Close()
-	if _, err := store.BootstrapAdmin(); err != nil {
+	if _, err := store.BootstrapAdminWithPassword(env("MESHWAY_BOOTSTRAP_PASSWORD", "admin")); err != nil {
 		log.Fatal("bootstrap administrator")
 	}
 	api := control.NewHTTPServer(store, nil)
-	mux := http.NewServeMux()
-	webDir := env("MESHWAY_WEB_DIR", filepath.Join(filepath.Dir(os.Args[0]), "web"))
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" {
-			http.ServeFile(w, r, filepath.Join(webDir, "index.html"))
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/assets/") {
-			name := strings.TrimPrefix(r.URL.Path, "/assets/")
-			if name != "app.js" && name != "style.css" {
-				http.NotFound(w, r)
-				return
-			}
-			http.ServeFile(w, r, filepath.Join(webDir, name))
-			return
-		}
-		http.NotFound(w, r)
-	})
-	mux.Handle("/api/", api.Handler())
-	server := &http.Server{Addr: env("MESHWAY_LISTEN", "127.0.0.1:19444"), Handler: headers(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	server := &http.Server{Addr: env("MESHWAY_LISTEN", "127.0.0.1:19444"), Handler: newHandler(env("MESHWAY_WEB_DIR", filepath.Join(filepath.Dir(os.Args[0]), "web")), api.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Printf("Meshway API listening on %s", server.Addr)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal("serve Meshway API")
 	}
+}
+
+func newHandler(webDir string, api http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, filepath.Join(webDir, "index.html"))
+	})
+	mux.HandleFunc("GET /assets/app.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, filepath.Join(webDir, "app.js"))
+	})
+	mux.HandleFunc("GET /assets/style.css", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, filepath.Join(webDir, "style.css"))
+	})
+	mux.Handle("/api/", api)
+	return headers(mux)
 }
 
 func env(key, fallback string) string {

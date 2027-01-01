@@ -149,12 +149,19 @@ func (s *Store) save() error {
 }
 
 func (s *Store) BootstrapAdmin() (bool, error) {
+	return s.BootstrapAdminWithPassword("admin")
+}
+
+func (s *Store) BootstrapAdminWithPassword(password string) (bool, error) {
+	if len([]rune(password)) == 0 || len([]rune(password)) > 128 {
+		return false, errors.New("bootstrap administrator password must be 1-128 characters")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.state.Users) != 0 {
 		return false, nil
 	}
-	hash, err := hashPassword("admin")
+	hash, err := hashPassword(password)
 	if err != nil {
 		return false, err
 	}

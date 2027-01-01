@@ -5,7 +5,7 @@ Meshway is a self-hosted account portal and VPN client. Its control API, account
 ## Current scope
 
 - Product and project name: **Meshway**.
-- First boot creates `admin` / `admin`; the first authenticated request is restricted to changing that temporary password (12-128 characters). Registration starts closed and can be opened by an administrator.
+- Local first boot creates `admin` / `admin`; the first authenticated request is restricted to changing that temporary password (12-128 characters). Public VPS deployment generates a random temporary admin password in `/etc/meshway/bootstrap.env` instead. Registration starts closed and can be opened by an administrator.
 - Enrollment codes are stored as hashes, expire after 10 minutes and can be used once. Devices get separate revocable tokens. Exit devices are hidden from client selection until an admin approves them and they heartbeat online.
 - Windows desktop source: `windows/Meshway.Desktop`, using the bundled Go WireGuard core.
 - Windows uses the embedded WireGuard Go engine and the included, signed Wintun 0.14.1 runtime. Client profiles are encrypted with Windows DPAPI for the current user; the desktop disconnect command asks the core to clean up routes before exiting.
@@ -28,7 +28,7 @@ Build/publish from Windows with `deploy/publish.ps1`. It uses the existing SSH k
 
 The installer disables only the previous project units named `strato-control`, `strato-portal` and `strato-https` when present. It does not uninstall or stop the pre-existing `tailscaled`, OpenVPN, system Nginx, or unrelated services. Old Strato project files and state are left in place. It starts `meshway-control` and a separate Nginx instance on TCP 9443; it does not open firewall ports.
 
-After a successful deployment, open `https://de.ikunhome.dpdns.org:9443`, sign in as `admin` with temporary password `admin`, and change it immediately. A local development server can be started with `go run ./cmd/meshwayd` and `MESHWAY_LISTEN=127.0.0.1:19444`; the default data path is `/var/lib/meshway` on Linux.
+After a successful deployment, open `https://de.ikunhome.dpdns.org:9443`, sign in as `admin` with the one-time password in `/etc/meshway/bootstrap.env`, and change it immediately. The previous Strato project databases remain untouched and are not automatically migrated. A local development server can be started with `go run ./cmd/meshwayd` and `MESHWAY_LISTEN=127.0.0.1:19444`; the default data path is `/var/lib/meshway` on Linux.
 
 ## Connect devices
 
@@ -63,4 +63,8 @@ Set-Location android
 .\gradlew.bat :app:assembleDebug
 ```
 
-The Android debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The control/auth tests run without external services. Live VPN verification still requires a publicly reachable Linux exit, provider UDP firewall access, and physical Windows/Android/Linux devices. No VPS migration or end-to-end public-network test is considered complete until IPv4, IPv6, DNS, route cleanup and node revocation are checked there. The VPS deployment script has not been run by this build task.
+The Android debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The control/auth tests run without external services. The VPS control plane has been deployed and its public HTTPS health, web UI, admin bootstrap and registration flows have been verified. Live VPN data-plane verification still requires a publicly reachable Linux exit, provider UDP firewall access, and physical Windows/Android/Linux devices; IPv4, IPv6, DNS, route cleanup and node revocation have not yet been validated end to end.
+
+## License
+
+Meshway's original code is licensed under GPL-3.0-only; see [LICENSE](LICENSE). Bundled third-party components, including Wintun, remain under their own licenses and notices.
