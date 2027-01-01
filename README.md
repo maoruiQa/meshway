@@ -1,0 +1,66 @@
+# Meshway
+
+Meshway is a self-hosted account portal and VPN client. Its control API, account flow, enrollment, node list, approval and client UI belong to this project. The Windows/Linux core embeds WireGuard Go; the Android app embeds WireGuard Tunnel. People do not install or sign in to Tailscale, Headscale, or a separate WireGuard client.
+
+## Current scope
+
+- Product and project name: **Meshway**.
+- First boot creates `admin` / `admin`; the first authenticated request is restricted to changing that temporary password (12-128 characters). Registration starts closed and can be opened by an administrator.
+- Enrollment codes are stored as hashes, expire after 10 minutes and can be used once. Devices get separate revocable tokens. Exit devices are hidden from client selection until an admin approves them and they heartbeat online.
+- Windows desktop source: `windows/Meshway.Desktop`, using the bundled Go WireGuard core.
+- Windows uses the embedded WireGuard Go engine and the included, signed Wintun 0.14.1 runtime. Client profiles are encrypted with Windows DPAPI for the current user; the desktop disconnect command asks the core to clean up routes before exiting.
+- Android source: `android/app`, using the embedded WireGuard Android tunnel backend as a client only. Android exit-node hosting is not supported. Tokens and private keys are encrypted with Android Keystore. The application does not configure Always-on VPN or a boot receiver.
+- Linux client: the `meshway` Go CLI with an in-process WireGuard TUN backend.
+- Linux exit agent: `meshway exit run`; it adds a per-device nftables NAT table and temporarily enables IP forwarding, restoring those settings on a clean stop.
+- User devices and exit agents start only when the person runs or connects them. The control service can start with the VPS.
+
+## Data-plane limits
+
+The first data plane connects each client directly to its selected exit over UDP. There is no relay service or NAT hole-punching. An exit node must have a publicly reachable UDP endpoint (or a router port-forward) and the configured UDP port must be allowed by the network firewall. Clients can connect from ordinary NAT networks because they initiate the tunnel outbound. Linux exit nodes are implemented; Windows exit-node forwarding is not yet implemented. Do not enroll a Windows computer as an exit.
+
+The initial overlay is `10.239.0.0/16` plus `fd42:6d65:7368:1::/64` for clients and `fd42:6d65:7368:2::/64` for exits. Installer preflight refuses an existing IPv4 route for `10.239.0.0/16`; change the allocation if this conflicts with a local network. Full-tunnel clients install split default routes for both IP families and set tunnel DNS to Cloudflare resolvers, restoring prior DNS settings on a clean disconnect. Linux clients require `systemd-resolved` (`resolvectl`) and root privileges; otherwise the client refuses to start the full tunnel. If the selected exit lacks working IPv6 egress, IPv6 traffic will fail closed rather than fall back to the local connection.
+
+Linux exit forwarding adds an isolated nftables table but does not rewrite the host's existing firewall chains. A host firewall with a restrictive forward policy must explicitly allow forwarding from the Meshway TUN interface. The installer does not modify provider firewalls; UDP `51900` must be opened there.
+
+## Install the control plane on the VPS
+
+Build/publish from Windows with `deploy/publish.ps1`. It uses the existing SSH key at `%USERPROFILE%\.ssh\id_ed25519_strato`, keeps that key local, and uploads only binaries, web assets and deploy files. The installer targets the existing Debian VPS and domain in the script. It checks the TLS certificate, overlay route and ports before installing.
+
+The installer disables only the previous project units named `strato-control`, `strato-portal` and `strato-https` when present. It does not uninstall or stop the pre-existing `tailscaled`, OpenVPN, system Nginx, or unrelated services. Old Strato project files and state are left in place. It starts `meshway-control` and a separate Nginx instance on TCP 9443; it does not open firewall ports.
+
+After a successful deployment, open `https://de.ikunhome.dpdns.org:9443`, sign in as `admin` with temporary password `admin`, and change it immediately. A local development server can be started with `go run ./cmd/meshwayd` and `MESHWAY_LISTEN=127.0.0.1:19444`; the default data path is `/var/lib/meshway` on Linux.
+
+## Connect devices
+
+1. Sign in to Meshway and create a one-time client enrollment code.
+2. Windows: build and publish in PowerShell:
+
+```powershell
+$env:GOOS = 'windows'
+$env:GOARCH = 'amd64'
+go build -buildvcs=false -o dist/meshway.exe ./cmd/meshway
+dotnet publish windows/Meshway.Desktop/Meshway.Desktop.csproj -c Release -r win-x64 --self-contained true -o dist/Meshway-Windows-x64
+Copy-Item dist/meshway.exe dist/Meshway-Windows-x64/meshway.exe -Force
+```
+
+`wintun.dll` and its license are included by the desktop project. Run Meshway as administrator, sign in, paste the code to enroll, select an approved online exit and connect.
+3. Android client only: install the built Meshway APK, sign in, enroll with a one-time client code, select an online exit, and accept Android's VPN permission prompt. Android devices cannot be deployed as exit nodes.
+4. Linux: run `meshway login --server https://de.ikunhome.dpdns.org:9443 --name USER`, then `meshway enroll --role client --name DEVICE`. It prompts for the one-time code without echoing it. Use `meshway nodes` to find an exit ID, then `sudo --preserve-env=HOME meshway connect --exit ID`. Ctrl+C disconnects.
+5. To share a Linux device as an exit, enroll it using `meshway enroll --role exit --name DEVICE --endpoint HOST:51900`. After an administrator approves it, run `sudo --preserve-env=HOME meshway exit run`. This only works when that endpoint is reachable over UDP.
+
+There is no automatic client or exit-node startup. Select a node and confirm the public IPv4/IPv6 address on the target network before trusting the tunnel. Revoking a client removes its peer from the exit on the next control poll; if the control service is unreachable, an exit keeps its last peer set until the next successful poll or process stop.
+
+## Build and test
+
+Requirements: Go 1.25 or newer for Windows/Linux binaries; .NET SDK 8 for the WPF app; JDK, Android SDK 36, Android Gradle Plugin 9.5 and Gradle 9.6 for Android.
+
+```powershell
+go test ./...
+go build -buildvcs=false ./...
+$env:GOOS = 'windows'; $env:GOARCH = 'amd64'; go build -buildvcs=false -o dist/meshway.exe ./cmd/meshway
+dotnet build windows/Meshway.Desktop/Meshway.Desktop.csproj
+Set-Location android
+.\gradlew.bat :app:assembleDebug
+```
+
+The Android debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The control/auth tests run without external services. Live VPN verification still requires a publicly reachable Linux exit, provider UDP firewall access, and physical Windows/Android/Linux devices. No VPS migration or end-to-end public-network test is considered complete until IPv4, IPv6, DNS, route cleanup and node revocation are checked there. The VPS deployment script has not been run by this build task.

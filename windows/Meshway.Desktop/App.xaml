@@ -1,0 +1,23 @@
+<Application x:Class="Meshway.Desktop.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" StartupUri="MainWindow.xaml">
+  <Application.Resources>
+    <SolidColorBrush x:Key="Ink" Color="#1E2933" />
+    <SolidColorBrush x:Key="Accent" Color="#176B57" />
+    <Style TargetType="Button">
+      <Setter Property="MinHeight" Value="36" />
+      <Setter Property="Padding" Value="12,5" />
+      <Setter Property="Margin" Value="0,0,8,0" />
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="MinHeight" Value="34" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="Margin" Value="0,4,0,10" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style TargetType="PasswordBox">
+      <Setter Property="MinHeight" Value="34" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="Margin" Value="0,4,0,10" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+  </Application.Resources>
+</Application>
