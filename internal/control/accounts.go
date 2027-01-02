@@ -90,7 +90,7 @@ func (s *Store) selectRelay(user User, auth string, c, x int64, port int) (relay
 	a, b := s.state.Nodes[c], s.state.Nodes[x]
 	u := s.state.Users[user.Name]
 	now := time.Now()
-	if s.state.Sessions[tokenHash(auth)].Device != c || a.Role != "client" || a.UserID != user.ID || b.Role != "exit" || !b.Approved || !s.enabled(b.UserID) || now.Sub(b.LastSeen) >= 18*time.Second || a.PublicKey == b.PublicKey {
+	if s.state.Sessions[tokenHash(auth)].Device != c || a.Role != "client" || a.UserID != user.ID || b.Role != "exit" || !s.exitApprovedLocked(b) || !s.enabled(b.UserID) || now.Sub(b.LastSeen) >= 18*time.Second || a.PublicKey == b.PublicKey {
 		return relay.Ticket{}, errors.New("device or approved online exit unavailable")
 	}
 	count := 0
@@ -262,6 +262,7 @@ func (s *HTTPServer) admin(w http.ResponseWriter, r *http.Request) {
 		Node                                          int64
 		Max                                           int
 		Expires                                       int64 `json:"expires_at"`
+		RequireApproval                               bool  `json:"require_approval"`
 		Limits                                        *Limits
 	}
 	if r.Method == "POST" && !readJSON(w, r, &in) {
@@ -279,7 +280,7 @@ func (s *HTTPServer) admin(w http.ResponseWriter, r *http.Request) {
 		for _, i := range st.Invites {
 			inv = append(inv, i)
 		}
-		writeJSON(w, 200, map[string]any{"mode": st.Mode, "users": users, "groups": st.Groups, "invites": inv, "sessions": db.live})
+		writeJSON(w, 200, map[string]any{"mode": st.Mode, "users": users, "groups": st.Groups, "invites": inv, "sessions": db.live, "require_exit_approval": st.ExitApproval != "disabled"})
 		return
 	}
 	bad := func() { writeError(w, 400, "invalid administration request") }
@@ -296,6 +297,11 @@ func (s *HTTPServer) admin(w http.ResponseWriter, r *http.Request) {
 		}
 		st.Mode = in.Mode
 		st.Registration = in.Mode == "public"
+	case "exit-approval":
+		st.ExitApproval = "disabled"
+		if in.RequireApproval {
+			st.ExitApproval = "required"
+		}
 	case "invite":
 		if in.Max < 0 || in.Expires != 0 && in.Expires <= time.Now().Unix() {
 			bad()

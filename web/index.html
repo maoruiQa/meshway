@@ -24,9 +24,9 @@
       <p id="password-error" class="error" role="status"></p>
     </section>
     <section id="app-view" hidden>
-      <div class="toolbar"><h1>设备</h1><button id="refresh">刷新</button><button class="primary" id="add-exit">下载 Linux 出口脚本</button><button id="change-password">更改密码</button></div>
+      <div class="toolbar"><h1>设备</h1><button id="refresh">刷新</button><label>出口系统<select id="exit-platform"><option value="linux">Linux</option><option value="windows">Windows</option></select></label><button class="primary" id="add-exit">下载出口脚本</button><button id="change-password">更改密码</button></div>
       <p id="notice" role="status"></p>
-      <p class="muted">客户端登录后自动添加。共享出口不需要公网 IP，需设备所有者同意和管理员批准。</p>
+      <p class="muted">客户端登录后自动添加。共享出口不需要公网 IP，需设备所有者同意；是否需要管理员批准由管理员设置。</p>
       <div id="nodes" class="table-wrap"></div>
       <div id="admin" class="admin" hidden>
         <h2>实时连接</h2><div id="sessions" class="table-wrap"></div>
@@ -35,6 +35,9 @@
           <form class="line" id="invite"><label>可用次数（0 不限）<input name="max" type="number" min="0" value="1" required></label><label>到期时间（留空不限）<input type="datetime-local" name="expiry"></label><button>创建邀请</button></form>
           <div id="new-link" hidden><label>仅显示一次，请妥善保存<input id="link" readonly></label><button id="copy">复制链接</button></div>
           <div id="invites" class="table-wrap"></div>
+        </details>
+        <details><summary>出口设备审批</summary>
+          <form class="line" id="exit-approval"><label class="toggle"><input name="require_approval" type="checkbox">新出口设备必须经管理员批准后才可供客户端连接</label><button>保存</button></form>
         </details>
         <details><summary>用户与分组</summary>
           <p>按账号合计，0 表示不限。分组策略对没有单独设置的用户生效。</p>

@@ -71,6 +71,7 @@ func (s *HTTPServer) Handler() http.Handler {
 func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		ServerURL string `json:"server_url"`
+		Platform  string `json:"platform"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -86,12 +87,57 @@ func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not issue exit enrollment key")
 		return
 	}
-	script := generatedExitScript(strings.TrimRight(input.ServerURL, "/"), key)
-	w.Header().Set("Content-Type", "application/x-sh; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="meshway-exit-linux.sh"`)
+	server := strings.TrimRight(input.ServerURL, "/")
+	contentType, filename, script := "application/x-sh; charset=utf-8", "meshway-exit-linux.sh", generatedExitScript(server, key)
+	if input.Platform == "windows" {
+		contentType, filename, script = "text/plain; charset=utf-8", "meshway-exit-windows.ps1", generatedWindowsExitScript(server, key)
+	} else if input.Platform != "linux" && input.Platform != "" {
+		writeError(w, http.StatusBadRequest, "platform must be linux or windows")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, script)
+}
+
+func generatedWindowsExitScript(serverURL, key string) string {
+	return fmt.Sprintf(`#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+$server = %s
+$enrollmentToken = %s
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Start-Process powershell.exe -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
+    exit
+}
+$installDir = Join-Path $env:LOCALAPPDATA 'Meshway'
+New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+$binary = Join-Path $installDir 'meshway.exe'
+$wintun = Join-Path $installDir 'wintun.dll'
+Invoke-WebRequest -UseBasicParsing -Uri ($server + '/downloads/meshway-windows-amd64.exe') -OutFile $binary
+Invoke-WebRequest -UseBasicParsing -Uri ($server + '/downloads/wintun.dll') -OutFile $wintun
+Invoke-WebRequest -UseBasicParsing -Uri ($server + '/downloads/Wintun-LICENSE.txt') -OutFile (Join-Path $installDir 'Wintun-LICENSE.txt')
+$env:PATH = $installDir + ';' + $env:PATH
+$env:MESHWAY_ENROLLMENT_TOKEN = $enrollmentToken
+try {
+    & $binary enroll --server $server --role exit --name $env:COMPUTERNAME
+    if ($LASTEXITCODE -ne 0) { throw 'Meshway exit enrollment failed.' }
+} finally {
+    Remove-Item Env:MESHWAY_ENROLLMENT_TOKEN -ErrorAction SilentlyContinue
+}
+Write-Host 'Exit node registered. An administrator must approve it if approval is enabled.'
+Write-Warning 'Windows NetNat provides IPv4 egress; IPv6 Internet egress through this Windows exit is not guaranteed.'
+Write-Host 'Sharing is active in this window. Press Ctrl+C to stop; no startup service is installed.'
+& $binary exit run
+if ($LASTEXITCODE -ne 0) { throw 'Meshway exit stopped with an error.' }
+`, powershellQuote(serverURL), powershellQuote(key))
+}
+
+func powershellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
 func generatedExitScript(serverURL, key string) string {
@@ -261,7 +307,7 @@ func (s *HTTPServer) settings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "settings unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"registration_open": open})
+	writeJSON(w, http.StatusOK, map[string]bool{"registration_open": open, "require_exit_approval": s.store.ExitApprovalRequired()})
 }
 
 func (s *HTTPServer) registration(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,15 @@ func TestNewHandlerServesWebAssetsAndAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, content := range map[string]string{
+		"meshway-windows-amd64.exe": "meshway-windows-binary",
+		"wintun.dll":                "wintun-driver",
+		"Wintun-LICENSE.txt":        "wintun-license",
+	} {
+		if err := os.WriteFile(filepath.Join(root, "bin", name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
 		"index.html": "meshway-home",
 		"app.js":     "meshway-app",
 		"style.css":  "meshway-style",
@@ -39,11 +48,14 @@ func TestNewHandlerServesWebAssetsAndAPI(t *testing.T) {
 	handler := newHandler(webDir, api)
 
 	for path, want := range map[string]string{
-		"/":                              "meshway-home",
-		"/assets/app.js":                 "meshway-app",
-		"/assets/style.css":              "meshway-style",
-		"/downloads/meshway-linux-amd64": "meshway-linux-binary",
-		"/api/v1/health":                 "api-health",
+		"/":                                    "meshway-home",
+		"/assets/app.js":                       "meshway-app",
+		"/assets/style.css":                    "meshway-style",
+		"/downloads/meshway-linux-amd64":       "meshway-linux-binary",
+		"/downloads/meshway-windows-amd64.exe": "meshway-windows-binary",
+		"/downloads/wintun.dll":                "wintun-driver",
+		"/downloads/Wintun-LICENSE.txt":        "wintun-license",
+		"/api/v1/health":                       "api-health",
 	} {
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))

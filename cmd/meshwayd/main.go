@@ -64,6 +64,20 @@ func newHandler(webDir string, api http.Handler) http.Handler {
 		w.Header().Set("Content-Disposition", `attachment; filename="meshway-linux-amd64"`)
 		http.ServeFile(w, r, filepath.Join(filepath.Dir(webDir), "bin", "meshway"))
 	})
+	mux.HandleFunc("GET /downloads/meshway-windows-amd64.exe", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="meshway-windows-amd64.exe"`)
+		http.ServeFile(w, r, filepath.Join(filepath.Dir(webDir), "bin", "meshway-windows-amd64.exe"))
+	})
+	mux.HandleFunc("GET /downloads/wintun.dll", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="wintun.dll"`)
+		http.ServeFile(w, r, filepath.Join(filepath.Dir(webDir), "bin", "wintun.dll"))
+	})
+	mux.HandleFunc("GET /downloads/Wintun-LICENSE.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		http.ServeFile(w, r, filepath.Join(filepath.Dir(webDir), "bin", "Wintun-LICENSE.txt"))
+	})
 	mux.Handle("/api/", api)
 	return headers(mux)
 }

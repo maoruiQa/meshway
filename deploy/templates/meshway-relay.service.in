@@ -10,8 +10,8 @@ Environment=MESHWAY_RELAY_PORT=51901
 EnvironmentFile=-/etc/meshway/relay.env
 RuntimeDirectory=meshway-relay
 RuntimeDirectoryMode=0700
-LoadCredential=chain:/etc/letsencrypt/live/de.ikunhome.dpdns.org/fullchain.pem
-LoadCredential=key:/etc/letsencrypt/live/de.ikunhome.dpdns.org/privkey.pem
+LoadCredential=chain:@MESHWAY_TLS_CERT@
+LoadCredential=key:@MESHWAY_TLS_KEY@
 ExecStart=/opt/meshway/bin/meshway-relay
 Restart=on-failure
 RestartSec=3

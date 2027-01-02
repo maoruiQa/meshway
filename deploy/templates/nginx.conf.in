@@ -12,13 +12,19 @@ http {
     limit_req_zone $binary_remote_addr zone=meshway_auth:10m rate=10r/m;
 
     server {
-        listen 9443 ssl;
-        listen [::]:9443 ssl;
-        server_name de.ikunhome.dpdns.org;
-        ssl_certificate /etc/letsencrypt/live/de.ikunhome.dpdns.org/fullchain.pem;
-        ssl_certificate_key /etc/letsencrypt/live/de.ikunhome.dpdns.org/privkey.pem;
+        listen @MESHWAY_WEB_PORT@ ssl;
+        listen [::]:@MESHWAY_WEB_PORT@ ssl;
+        server_name @MESHWAY_DOMAIN@;
+        ssl_certificate @MESHWAY_TLS_CERT@;
+        ssl_certificate_key @MESHWAY_TLS_KEY@;
         ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_prefer_server_ciphers off;
+        ssl_session_cache shared:meshway_tls:10m;
+        ssl_session_timeout 1d;
         ssl_session_tickets off;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
         client_max_body_size 16k;
 
         location = /api/v1/auth/login {
@@ -32,6 +38,7 @@ http {
         location / {
             proxy_pass http://127.0.0.1:19444;
             proxy_http_version 1.1;
+            proxy_buffering off;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-Proto https;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

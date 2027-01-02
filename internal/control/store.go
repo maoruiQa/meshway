@@ -43,6 +43,7 @@ type persistedState struct {
 	NodeTokens   map[int64]string         `json:"node_tokens"`
 	Routes       map[int64]int64          `json:"routes"`
 	Mode         string                   `json:"mode"`
+	ExitApproval string                   `json:"exit_approval_mode"`
 	Invites      map[string]Invite        `json:"invites"`
 	Groups       map[string]Limits        `json:"groups"`
 	Registration bool                     `json:"registration_open"`
@@ -132,6 +133,9 @@ func (s *persistedState) normalize() {
 		if s.Registration {
 			s.Mode = "public"
 		}
+	}
+	if s.ExitApproval == "" {
+		s.ExitApproval = "required"
 	}
 	for name, u := range s.Users {
 		if u.Group == "" {
@@ -502,8 +506,12 @@ func (s *Store) Nodes(user User) ([]Node, error) {
 	defer s.mu.Unlock()
 	nodes := []Node{}
 	for _, node := range s.state.Nodes {
-		if !user.Admin && node.UserID != user.ID && !(node.Role == "exit" && node.Approved) {
+		approved := s.exitApprovedLocked(node)
+		if !user.Admin && node.UserID != user.ID && !(node.Role == "exit" && approved) {
 			continue
+		}
+		if node.Role == "exit" {
+			node.Approved = approved
 		}
 		node.Online = s.enabled(node.UserID) && time.Since(node.LastSeen) < 18*time.Second
 		for _, l := range s.live {
@@ -520,6 +528,20 @@ func (s *Store) Nodes(user User) ([]Node, error) {
 		return nodes[i].Name < nodes[j].Name
 	})
 	return nodes, nil
+}
+
+func (s *Store) exitApprovalRequiredLocked() bool {
+	return s.state.ExitApproval != "disabled"
+}
+
+func (s *Store) ExitApprovalRequired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exitApprovalRequiredLocked()
+}
+
+func (s *Store) exitApprovedLocked(node Node) bool {
+	return node.Approved || node.Role == "exit" && !s.exitApprovalRequiredLocked()
 }
 
 func (s *Store) ApproveExit(id int64) error {
@@ -558,7 +580,7 @@ func (s *Store) SelectExit(user User, clientID, exitID int64) error {
 	defer s.mu.Unlock()
 	client, clientOK := s.state.Nodes[clientID]
 	exit, exitOK := s.state.Nodes[exitID]
-	if !clientOK || !exitOK || client.UserID != user.ID || client.Role != "client" || exit.Role != "exit" || !exit.Approved || time.Since(exit.LastSeen) >= 45*time.Second {
+	if !clientOK || !exitOK || client.UserID != user.ID || client.Role != "client" || exit.Role != "exit" || !s.exitApprovedLocked(exit) || time.Since(exit.LastSeen) >= 45*time.Second {
 		return errors.New("device or approved online exit is unavailable")
 	}
 	s.state.Routes[clientID] = exitID
@@ -585,7 +607,7 @@ func (s *Store) ExitPeers(exitID int64, token string) ([]Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	exit, ok := s.state.Nodes[exitID]
-	if !ok || exit.Role != "exit" || !s.enabled(exit.UserID) || !exit.Approved || s.state.NodeTokens[exitID] != tokenHash(token) {
+	if !ok || exit.Role != "exit" || !s.enabled(exit.UserID) || !s.exitApprovedLocked(exit) || s.state.NodeTokens[exitID] != tokenHash(token) {
 		return nil, errors.New("unknown exit node token")
 	}
 	peers := []Node{}
