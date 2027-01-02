@@ -10,14 +10,15 @@ import (
 	"net"
 	"strings"
 
-	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
+	"meshway/internal/relay"
 )
 
 type Tunnel struct {
-	device    *device.Device
-	cleanup   func()
+	link    *relay.Link
+	device  *device.Device
+	cleanup func()
 }
 
 const tunnelMTU = 1280
@@ -30,10 +31,7 @@ func NewKeyPair() (private, public string, err error) {
 	return base64.StdEncoding.EncodeToString(privateKey.Bytes()), base64.StdEncoding.EncodeToString(privateKey.PublicKey().Bytes()), nil
 }
 
-func Start(privateKey, peerKey, endpoint, controlServer, address, address6 string) (*Tunnel, error) {
-	if endpoint == "" {
-		return nil, errors.New("exit endpoint is empty")
-	}
+func Start(privateKey, peerKey, controlServer, address, address6 string, ticket relay.Ticket) (*Tunnel, error) {
 	private, err := decodeKey(privateKey)
 	if err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
@@ -42,14 +40,23 @@ func Start(privateKey, peerKey, endpoint, controlServer, address, address6 strin
 	if err != nil {
 		return nil, fmt.Errorf("invalid exit key: %w", err)
 	}
-	if _, _, err := net.SplitHostPort(endpoint); err != nil {
-		return nil, errors.New("exit endpoint must be host:port")
+	bind := relay.NewBind(controlServer)
+	const endpoint = "127.0.0.1:1"
+	link, err := bind.Set(endpoint, ticket)
+	if err != nil {
+		return nil, err
 	}
+	success := false
+	defer func() {
+		if !success {
+			link.Close()
+		}
+	}()
 	interfaceDevice, err := tun.CreateTUN("Meshway", tunnelMTU)
 	if err != nil {
 		return nil, fmt.Errorf("create Meshway tunnel interface: %w", err)
 	}
-	engine := device.NewDevice(interfaceDevice, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "meshway: "))
+	engine := device.NewDevice(interfaceDevice, bind, device.NewLogger(device.LogLevelError, "meshway: "))
 	configuration := fmt.Sprintf("private_key=%s\npublic_key=%s\nendpoint=%s\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\npersistent_keepalive_interval=25\n", hex.EncodeToString(private), hex.EncodeToString(peer), endpoint)
 	if err := engine.IpcSet(configuration); err != nil {
 		engine.Close()
@@ -64,18 +71,35 @@ func Start(privateKey, peerKey, endpoint, controlServer, address, address6 strin
 		engine.Close()
 		return nil, fmt.Errorf("get tunnel interface name: %w", err)
 	}
-	cleanup, err := installRoutes(interfaceName, address, address6, endpoint, controlServer)
+	cleanup, err := installRoutes(interfaceName, address, address6, link.Address(), controlServer)
 	if err != nil {
 		engine.Close()
 		return nil, err
 	}
-	return &Tunnel{device: engine, cleanup: cleanup}, nil
+	success = true
+	return &Tunnel{link: link, device: engine, cleanup: cleanup}, nil
 }
 
+func (t *Tunnel) Healthy() bool {
+	if !t.link.Healthy() {
+		return false
+	}
+	st, e := t.device.IpcGet()
+	if e != nil {
+		return false
+	}
+	for _, l := range strings.Split(st, "\n") {
+		if strings.HasPrefix(l, "last_handshake_time_sec=") && l != "last_handshake_time_sec=0" {
+			return true
+		}
+	}
+	return false
+}
 func (t *Tunnel) Close() {
 	if t == nil {
 		return
 	}
+	t.link.Close()
 	if t.cleanup != nil {
 		t.cleanup()
 	}

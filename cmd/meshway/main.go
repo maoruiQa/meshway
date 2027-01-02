@@ -20,6 +20,7 @@ import (
 	"golang.org/x/term"
 	"meshway/internal/control"
 	"meshway/internal/exitagent"
+	"meshway/internal/relay"
 	"meshway/internal/transport"
 )
 
@@ -35,11 +36,60 @@ type profile struct {
 	Role        string `json:"role"`
 	Address     string `json:"address"`
 	Address6    string `json:"address6"`
-	Endpoint    string `json:"endpoint"`
+	LastExit    int64  `json:"last_exit"`
 }
 
 type apiError struct {
-	Error string `json:"error"`
+	Message string `json:"error"`
+	Status  int    `json:"-"`
+}
+
+func (e *apiError) Error() string { return e.Message }
+
+type clientSession struct {
+	Node        control.Node `json:"node"`
+	Token       string       `json:"access_token"`
+	DeviceToken string       `json:"device_token"`
+}
+
+// enrollClient reuses the saved device identity when possible. If the server
+// reports that cached device as revoked, it registers a fresh key instead of
+// leaving the account permanently unable to sign in on this machine.
+func enrollClient(base, accessToken, name string, cfg *profile) (clientSession, error) {
+	var out clientSession
+	reused := cfg.NodeID != 0 && cfg.PrivateKey != "" && cfg.PublicKey != "" && cfg.DeviceToken != ""
+	if !reused {
+		private, public, err := transport.NewKeyPair()
+		if err != nil {
+			return out, err
+		}
+		cfg.PrivateKey, cfg.PublicKey = private, public
+	}
+	request := map[string]any{"name": name, "public_key": cfg.PublicKey}
+	if reused {
+		request["node_id"] = cfg.NodeID
+		request["device_token"] = cfg.DeviceToken
+	}
+	err := call(base, "POST", "/api/v1/client", accessToken, request, &out)
+	var detail *apiError
+	if err != nil && reused && errors.As(err, &detail) && detail.Status == http.StatusConflict {
+		private, public, keyErr := transport.NewKeyPair()
+		if keyErr != nil {
+			return out, keyErr
+		}
+		cfg.NodeID, cfg.DeviceToken = 0, ""
+		cfg.PrivateKey, cfg.PublicKey = private, public
+		out = clientSession{}
+		err = call(base, "POST", "/api/v1/client", accessToken, map[string]any{"name": name, "public_key": public}, &out)
+	}
+	if err != nil {
+		return out, err
+	}
+	cfg.AccessToken = out.Token
+	cfg.NodeID = out.Node.ID
+	cfg.DeviceToken = out.DeviceToken
+	cfg.Role = "client"
+	return out, nil
 }
 
 func main() {
@@ -51,6 +101,9 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	if os.Args[1] == "exit" || os.Args[1] == "enroll" {
+		configPath = filepath.Join(filepath.Dir(configPath), "exit.json")
+	}
 	config, err := readProfile(configPath)
 	if err != nil {
 		fatal(err)
@@ -60,10 +113,22 @@ func main() {
 		config = login(config, configPath, os.Args[2:])
 	case "enroll":
 		enroll(config, configPath, os.Args[2:])
+	case "logout":
+		requireLogin(config)
+		if err := call(config.Server, "POST", "/api/v1/auth/logout", config.AccessToken, struct{}{}, nil); err != nil {
+			fmt.Fprintln(os.Stderr, "Server sign-out not confirmed:", err)
+		}
+		config.AccessToken = ""
+		config.LastExit = 0
+		if err := writeProfile(configPath, config); err != nil {
+			fatal(err)
+		}
 	case "nodes":
 		listNodes(config)
 	case "connect":
-		connect(config, os.Args[2:])
+		if err := connect(config, configPath, os.Args[2:]); err != nil {
+			fatal(err)
+		}
 	case "exit":
 		exitCommand(config, os.Args[2:])
 	case "keygen":
@@ -81,8 +146,8 @@ func main() {
 func usage() {
 	fmt.Println("Meshway self-hosted VPN client")
 	fmt.Println("  meshway login --server https://vpn.example --name admin")
-	fmt.Println("  meshway enroll --role client --name laptop")
-	fmt.Println("  meshway enroll --role exit --name exit-pc --endpoint-host public-host")
+	fmt.Println("  meshway logout")
+
 	fmt.Println("  meshway nodes")
 	fmt.Println("  meshway connect --exit NODE_ID")
 	fmt.Println("  meshway exit run")
@@ -159,6 +224,9 @@ func login(cfg profile, configPath string, args []string) profile {
 	if err := call(base, "POST", "/api/v1/auth/login", "", map[string]string{"name": *name, "password": password}, &result); err != nil {
 		fatal(err)
 	}
+	if cfg.Server != base || cfg.UserName != result.User.Name {
+		cfg = profile{}
+	}
 	cfg.Server, cfg.UserName, cfg.AccessToken = base, result.User.Name, result.Token
 	if result.User.MustChange {
 		fmt.Println("The temporary password must be changed before continuing.")
@@ -181,58 +249,52 @@ func login(cfg profile, configPath string, args []string) profile {
 		}
 		return login(cfg, configPath, []string{"--server", base, "--name", result.User.Name})
 	}
+	nameLocal, _ := os.Hostname()
+	if _, err := enrollClient(base, cfg.AccessToken, nameLocal, &cfg); err != nil {
+		fatal(err)
+	}
 	if err := writeProfile(configPath, cfg); err != nil {
 		fatal(err)
 	}
-	fmt.Println("Signed in to Meshway as " + cfg.UserName + ".")
+	fmt.Println("Signed in as", cfg.UserName)
 	return cfg
 }
-
 func enroll(cfg profile, configPath string, args []string) {
-	flags := flag.NewFlagSet("enroll", flag.ExitOnError)
-	role := flags.String("role", "client", "client or exit")
-	name := flags.String("name", "", "device name")
-	endpointHost := flags.String("endpoint-host", "", "public host or IP for an exit node (UDP port is server-configured)")
-	_ = flags.Parse(args)
-	requireLogin(cfg)
-	if *name == "" {
-		*name = readLine("Device name: ")
+	f := flag.NewFlagSet("enroll", flag.ExitOnError)
+	server := f.String("server", "", "HTTPS server")
+	name := f.String("name", "", "device name")
+	role := f.String("role", "", "exit")
+	f.Parse(args)
+	base, e := secureURL(*server)
+	if e != nil {
+		fatal(e)
 	}
-	if *role == "exit" && *endpointHost == "" {
-		*endpointHost = readLine("Public exit host or IP (UDP port is set by the server): ")
+	key := os.Getenv("MESHWAY_ENROLLMENT_TOKEN")
+	if *role != "exit" || key == "" {
+		fatal(errors.New("use the exit script from the portal"))
 	}
-	key := strings.TrimSpace(os.Getenv("MESHWAY_ENROLLMENT_TOKEN"))
-	if key == "" {
-		key = readSecret("One-time enrollment code: ")
+	private, public, e := transport.NewKeyPair()
+	if e != nil {
+		fatal(e)
 	}
-	private, public, err := transport.NewKeyPair()
-	if err != nil {
-		fatal(err)
+	var out struct {
+		Node  control.Node `json:"node"`
+		Token string       `json:"device_token"`
 	}
-	var result struct {
-		Node        control.Node `json:"node"`
-		DeviceToken string       `json:"device_token"`
+	if e := call(base, "POST", "/api/v1/nodes/enroll", "", map[string]string{"token": key, "name": *name, "public_key": public}, &out); e != nil {
+		fatal(e)
 	}
-	request := map[string]string{"token": key, "name": *name, "public_key": public, "endpoint_host": *endpointHost}
-	if err := call(cfg.Server, "POST", "/api/v1/nodes/enroll", "", request, &result); err != nil {
-		fatal(err)
+	n := out.Node
+	if e := writeProfile(configPath, profile{Server: base, NodeID: n.ID, Role: n.Role, PrivateKey: private, DeviceToken: out.Token, Address: n.Address, Address6: n.Address6}); e != nil {
+		fatal(e)
 	}
-	cfg.NodeID, cfg.NodeName, cfg.Role = result.Node.ID, result.Node.Name, result.Node.Role
-	cfg.Address, cfg.Address6, cfg.Endpoint = result.Node.Address, result.Node.Address6, result.Node.Endpoint
-	cfg.PrivateKey, cfg.PublicKey, cfg.DeviceToken = private, public, result.DeviceToken
-	if err := writeProfile(configPath, cfg); err != nil {
-		fatal(err)
-	}
-	fmt.Printf("Enrolled %s as %s (node %d, address %s).\n", cfg.NodeName, cfg.Role, cfg.NodeID, cfg.Address)
-	if cfg.Role == "exit" {
-		fmt.Println("An administrator must approve this exit before clients can select it.")
-	}
+	fmt.Println("Registered exit", n.ID)
 }
 
 func listNodes(cfg profile) {
 	requireLogin(cfg)
 	var nodes []control.Node
-	if err := call(cfg.Server, "GET", "/api/v1/nodes", cfg.AccessToken, nil, &nodes); err != nil {
+	if err := call(cfg.Server, "GET", "/api/v1/exits", cfg.AccessToken, nil, &nodes); err != nil {
 		fatal(err)
 	}
 	for _, node := range nodes {
@@ -247,18 +309,19 @@ func listNodes(cfg profile) {
 	}
 }
 
-func connect(cfg profile, args []string) {
+func connect(cfg profile, path string, args []string) error {
 	flags := flag.NewFlagSet("connect", flag.ExitOnError)
-	exitID := flags.Int64("exit", 0, "approved online exit node ID")
+	exitID := flags.Int64("exit", cfg.LastExit, "approved online exit node ID")
 	_ = flags.Parse(args)
 	requireLogin(cfg)
 	if cfg.Role != "client" || cfg.NodeID == 0 {
-		fatal(errors.New("enroll this device with --role client first"))
+		return errors.New("please sign in again")
 	}
 	if *exitID == 0 {
 		fatal(errors.New("select an exit with --exit NODE_ID"))
 	}
 	var result struct {
+		Relay          relay.Ticket `json:"relay"`
 		Status         string       `json:"status"`
 		Exit           control.Node `json:"exit"`
 		ClientAddress  string       `json:"client_address"`
@@ -272,19 +335,46 @@ func connect(cfg profile, args []string) {
 	if result.Status != "selected" && result.Status != "connected" {
 		fatal(errors.New("server did not select the exit"))
 	}
-	tunnel, err := transport.Start(cfg.PrivateKey, result.Exit.PublicKey, result.Exit.Endpoint, cfg.Server, result.ClientAddress, result.ClientAddress6)
+	defer call(cfg.Server, "POST", "/api/v1/disconnect", cfg.AccessToken, struct{}{}, nil)
+	if _, e := net.InterfaceByName("MeshwayExit"); e == nil {
+		return errors.New("stop sharing this computer before connecting")
+	}
+	if os.Getenv("MESHWAY_STOP_FILE") == "" && cfg.LastExit != *exitID {
+		cfg.LastExit = *exitID
+		if e := writeProfile(path, cfg); e != nil {
+			return e
+		}
+	}
+	tunnel, err := transport.Start(cfg.PrivateKey, result.Exit.PublicKey, cfg.Server, result.ClientAddress, result.ClientAddress6, result.Relay)
 	if err != nil {
-		fatal(err)
+		return err
 	}
 	defer tunnel.Close()
-	fmt.Printf("Meshway connected globally through %s. Press Ctrl+C to disconnect.\n", result.Exit.Name)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if stopFile := strings.TrimSpace(os.Getenv("MESHWAY_STOP_FILE")); stopFile != "" {
 		go watchStopFile(ctx, stop, stopFile)
 	}
-	go heartbeat(ctx, cfg)
-	<-ctx.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	start := time.Now()
+	state := "connecting"
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if tunnel.Healthy() {
+				if state != "connected" {
+					state = "connected"
+					fmt.Println("Connected globally through", result.Exit.Name)
+				}
+			} else if state == "connected" || state == "connecting" && time.Since(start) > 18*time.Second {
+				state = "blocked"
+				fmt.Println("Relay unavailable. Tunnel retained; disconnect to restore normal networking.")
+			}
+		}
+	}
 }
 
 func watchStopFile(ctx context.Context, stop context.CancelFunc, path string) {
@@ -308,32 +398,14 @@ func exitCommand(cfg profile, args []string) {
 	if len(args) != 1 || args[0] != "run" {
 		fatal(errors.New("usage: meshway exit run"))
 	}
-	requireLogin(cfg)
 	if cfg.Role != "exit" || cfg.NodeID == 0 {
-		fatal(errors.New("enroll this device with --role exit first"))
-	}
-	_, port, err := net.SplitHostPort(cfg.Endpoint)
-	if err != nil {
-		fatal(errors.New("exit endpoint must use host:port"))
+		fatal(errors.New("run the exit script first"))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Println("Meshway exit is running. Press Ctrl+C to stop sharing this device.")
-	if err := exitagent.Run(ctx, cfg.Server, cfg.DeviceToken, cfg.NodeID, cfg.PrivateKey, cfg.Address, cfg.Address6, port); err != nil {
+	if err := exitagent.Run(ctx, cfg.Server, cfg.DeviceToken, cfg.NodeID, cfg.PrivateKey, cfg.Address, cfg.Address6); err != nil {
 		fatal(err)
-	}
-}
-
-func heartbeat(ctx context.Context, cfg profile) {
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_ = call(cfg.Server, "POST", "/api/v1/nodes/heartbeat", cfg.DeviceToken, map[string]int64{"node_id": cfg.NodeID}, nil)
-		}
 	}
 }
 
@@ -344,6 +416,9 @@ func requireLogin(cfg profile) {
 }
 
 func secureURL(raw string) (string, error) {
+	if raw != "" && !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
 	parsed, err := url.Parse(strings.TrimRight(raw, "/"))
 	if err != nil || parsed.Host == "" {
 		return "", errors.New("invalid Meshway server URL")
@@ -381,12 +456,12 @@ func call(base, method, path, token string, input, output any) error {
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		var detail apiError
-		_ = json.NewDecoder(response.Body).Decode(&detail)
-		if detail.Error == "" {
-			detail.Error = response.Status
+		detail := &apiError{Status: response.StatusCode}
+		_ = json.NewDecoder(response.Body).Decode(detail)
+		if detail.Message == "" {
+			detail.Message = response.Status
 		}
-		return errors.New(detail.Error)
+		return detail
 	}
 	if output == nil {
 		return nil

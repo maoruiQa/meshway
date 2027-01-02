@@ -50,13 +50,16 @@ func TestAuthRequiresTemporaryPasswordChangeAndAdminToggle(t *testing.T) {
 	requestJSON(t, client, server.URL, "/api/v1/auth/register", "", map[string]any{"name": "alice", "password": "correct-horse-2027"}, http.StatusCreated, nil)
 }
 
-func TestEnrollAppliesServerExitPort(t *testing.T) {
+func TestEnrollWithoutPublicAddress(t *testing.T) {
 	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 	if _, err := store.BootstrapAdmin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ChangePassword(1, "admin", "new-password-example"); err != nil {
 		t.Fatal(err)
 	}
 	key, _, err := store.IssueEnrollmentKey(1, "exit")
@@ -69,7 +72,7 @@ func TestEnrollAppliesServerExitPort(t *testing.T) {
 	}
 	server := httptest.NewServer(NewHTTPServerWithExitPort(store, nil, 52017).Handler())
 	defer server.Close()
-	body := map[string]string{"token": key, "name": "exit", "public_key": publicKey, "endpoint_host": "exit.example"}
+	body := map[string]string{"token": key, "name": "exit", "public_key": publicKey}
 	response := requestJSON(t, server.Client(), server.URL, "/api/v1/nodes/enroll", "", body, http.StatusCreated, nil)
 	var result struct {
 		Node Node `json:"node"`
@@ -77,8 +80,8 @@ func TestEnrollAppliesServerExitPort(t *testing.T) {
 	if err := json.Unmarshal(response, &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Node.Endpoint != "exit.example:52017" {
-		t.Fatalf("server did not apply its configured exit port: %q", result.Node.Endpoint)
+	if result.Node.Endpoint != "" {
+		t.Fatalf("server exposed a direct endpoint: %q", result.Node.Endpoint)
 	}
 }
 
@@ -126,7 +129,7 @@ func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
 	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "http://vpn.example", "endpoint_host": "vpn.example"}, http.StatusBadRequest, nil)
 	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "https://vpn.example", "endpoint_host": "invalid host"}, http.StatusBadRequest, nil)
 
-	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/exit-script", strings.NewReader("{\"server_url\":\"https://vpn.example\",\"endpoint_host\":\"vpn.example\"}"))
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/exit-script", strings.NewReader("{\"server_url\":\"https://vpn.example\"}"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +147,7 @@ func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
 	if _, err := script.ReadFrom(response.Body); err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"server='https://vpn.example'", "endpoint_host='vpn.example'", "enroll --role exit", "enrollment_token='", "downloads/meshway-linux-amd64", "meshway exit run", "Press Ctrl+C", "administrator must approve"} {
+	for _, expected := range []string{"server='https://vpn.example'", "--role exit", "enrollment_token='", "downloads/meshway-linux-amd64", "meshway exit run", "Press Ctrl+C", "administrator must approve"} {
 		if !strings.Contains(script.String(), expected) {
 			t.Errorf("generated script does not contain %q", expected)
 		}
@@ -186,4 +189,45 @@ func requestJSON(t *testing.T, client *http.Client, baseURL, path, token string,
 		*result = append((*result)[:0], buf.Bytes()...)
 	}
 	return buf.Bytes()
+}
+
+func TestAdminInvitesGroupsSessionsAndRevocation(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.BootstrapAdmin(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(NewHTTPServer(store, nil).Handler())
+	defer server.Close()
+	client := server.Client()
+	login := requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]any{"name": "admin", "password": "admin"}, 200, nil)
+	var auth struct {
+		Token string `json:"access_token"`
+	}
+	if err = json.Unmarshal(login, &auth); err != nil {
+		t.Fatal(err)
+	}
+	requestJSON(t, client, server.URL, "/api/v1/auth/change-password", auth.Token, map[string]string{"current": "admin", "new": "correct-horse-2027"}, 200, nil)
+	login = requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]any{"name": "admin", "password": "correct-horse-2027"}, 200, nil)
+	_ = json.Unmarshal(login, &auth)
+	requestJSON(t, client, server.URL, "/api/v1/admin", auth.Token, map[string]string{"action": "mode", "mode": "invite"}, 200, nil)
+	created := requestJSON(t, client, server.URL, "/api/v1/admin", auth.Token, map[string]any{"action": "invite", "max": 1}, 200, nil)
+	var invite struct {
+		Code string `json:"invite"`
+	}
+	if err = json.Unmarshal(created, &invite); err != nil || invite.Code == "" {
+		t.Fatal("invite not issued", err)
+	}
+	requestJSON(t, client, server.URL, "/api/v1/auth/register", "", map[string]any{"name": "alice", "password": "correct-horse-2027", "invite": invite.Code}, 201, nil)
+	requestJSON(t, client, server.URL, "/api/v1/auth/register", "", map[string]any{"name": "bobby", "password": "correct-horse-2027", "invite": invite.Code}, 400, nil)
+	requestJSON(t, client, server.URL, "/api/v1/admin", auth.Token, map[string]any{"action": "group", "group": "basic", "limits": Limits{Online: 1, Up: 256, Down: 512}}, 200, nil)
+	requestJSON(t, client, server.URL, "/api/v1/admin", auth.Token, map[string]any{"action": "assign", "name": "alice", "group": "basic", "limits": Limits{Online: 2}}, 200, nil)
+	requestJSON(t, client, server.URL, "/api/v1/admin", auth.Token, map[string]string{"action": "reset", "name": "alice", "password": "rotated-password-2027"}, 200, nil)
+	requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]any{"name": "alice", "password": "correct-horse-2027"}, 401, nil)
+	requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]any{"name": "alice", "password": "rotated-password-2027"}, 200, nil)
+	requestJSON(t, client, server.URL, "/api/v1/admin", auth.Token, map[string]string{"action": "delete", "name": "alice"}, 200, nil)
+	requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]any{"name": "alice", "password": "rotated-password-2027"}, 401, nil)
 }

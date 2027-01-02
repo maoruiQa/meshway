@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+
 	"net/http"
 	"net/url"
 	"strconv"
@@ -42,7 +42,7 @@ func (s *HTTPServer) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "product": "Meshway"})
 	})
 	mux.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]int{"exit_udp_port": s.exitPort})
+		writeJSON(w, http.StatusOK, map[string]int{"exit_udp_port": s.exitPort, "relay_port": s.exitPort})
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/register", s.register)
@@ -52,7 +52,10 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/me", s.auth(s.me))
 	mux.HandleFunc("GET /api/v1/settings", s.auth(s.settings))
 	mux.HandleFunc("POST /api/v1/admin/registration", s.auth(s.registration))
-	mux.HandleFunc("POST /api/v1/enrollment-keys", s.auth(s.issueKey))
+	mux.HandleFunc("POST /api/v1/client", s.auth(s.client))
+	mux.HandleFunc("POST /api/v1/disconnect", s.auth(s.disconnect))
+	mux.HandleFunc("GET /api/v1/admin", s.auth(s.admin))
+	mux.HandleFunc("POST /api/v1/admin", s.auth(s.admin))
 	mux.HandleFunc("POST /api/v1/exit-script", s.auth(s.exitScript))
 	mux.HandleFunc("POST /api/v1/nodes/enroll", s.enroll)
 	mux.HandleFunc("POST /api/v1/nodes/heartbeat", s.heartbeat)
@@ -67,8 +70,7 @@ func (s *HTTPServer) Handler() http.Handler {
 
 func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		ServerURL    string `json:"server_url"`
-		EndpointHost string `json:"endpoint_host"`
+		ServerURL string `json:"server_url"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -78,17 +80,13 @@ func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "server_url must be an HTTPS origin")
 		return
 	}
-	if !validEndpointHost(input.EndpointHost) {
-		writeError(w, http.StatusBadRequest, "endpoint_host must be a reachable host or IP address")
-		return
-	}
 	user := currentUser(r)
 	key, _, err := s.store.IssueEnrollmentKey(user.ID, "exit")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not issue exit enrollment key")
 		return
 	}
-	script := generatedExitScript(strings.TrimRight(input.ServerURL, "/"), input.EndpointHost, key)
+	script := generatedExitScript(strings.TrimRight(input.ServerURL, "/"), key)
 	w.Header().Set("Content-Type", "application/x-sh; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="meshway-exit-linux.sh"`)
 	w.Header().Set("Cache-Control", "no-store")
@@ -96,19 +94,21 @@ func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, script)
 }
 
-func generatedExitScript(serverURL, endpoint, key string) string {
+func generatedExitScript(serverURL, key string) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 umask 077
 
 server=%s
-endpoint_host=%s
 enrollment_token=%s
 name="$(hostname)"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
-for command in curl sudo; do
+echo "Share Internet access from this device via $server? Only continue on a device you administer."
+read -r -p "Type YES to share: " consent
+[[ $consent == YES ]] || exit 1
+for command in curl sudo ip nft; do
     command -v "$command" >/dev/null || { echo "Missing required command: $command" >&2; exit 1; }
 done
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
@@ -120,37 +120,16 @@ sudo install -m 0755 "$tmp" /usr/local/bin/meshway
 rm -f "$tmp"
 trap - EXIT
 
-/usr/local/bin/meshway login --server "$server"
-MESHWAY_ENROLLMENT_TOKEN="$enrollment_token" /usr/local/bin/meshway enroll --role exit --name "$name" --endpoint-host "$endpoint_host"
+MESHWAY_ENROLLMENT_TOKEN="$enrollment_token" /usr/local/bin/meshway enroll --server "$server" --role exit --name "$name"
 unset enrollment_token
 echo 'Exit node registered. An administrator must approve it before client use.'
 echo 'Starting the exit node now. Press Ctrl+C to stop; no startup service is installed.'
 sudo --preserve-env=HOME /usr/local/bin/meshway exit run
-`, shellQuote(serverURL), shellQuote(endpoint), shellQuote(key))
+`, shellQuote(serverURL), shellQuote(key))
 }
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
-}
-
-func validEndpointHost(host string) bool {
-	if net.ParseIP(host) != nil {
-		return true
-	}
-	if len(host) < 1 || len(host) > 253 {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, char := range label {
-			if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-') {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func (s *HTTPServer) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -165,9 +144,27 @@ func (s *HTTPServer) auth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "session expired or invalid")
 			return
 		}
-		if user.MustChange && r.URL.Path != "/api/v1/auth/change-password" {
+		// A temporary-password session may only inspect its own profile, sign
+		// out, or change the password. /me is needed so the web portal can
+		// decide to show the password form instead of discarding the session.
+		if user.MustChange && r.URL.Path != "/api/v1/me" && r.URL.Path != "/api/v1/auth/change-password" && r.URL.Path != "/api/v1/auth/logout" {
 			writeError(w, http.StatusForbidden, "change the temporary password before continuing")
 			return
+		}
+		s.store.mu.Lock()
+		session, ok := s.store.state.Sessions[tokenHash(token)]
+		s.store.mu.Unlock()
+		if !ok {
+			writeError(w, 401, "session revoked")
+			return
+		}
+		if session.Device != 0 {
+			switch r.URL.Path {
+			case "/api/v1/me", "/api/v1/auth/logout", "/api/v1/auth/change-password", "/api/v1/exits", "/api/v1/connect", "/api/v1/disconnect":
+			default:
+				writeError(w, 403, "use the account portal")
+				return
+			}
 		}
 		next(w, r.WithContext(context.WithValue(r.Context(), userKey, user)))
 	}
@@ -194,12 +191,13 @@ func (s *HTTPServer) login(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) register(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Name     string `json:"name"`
+		Invite   string `json:"invite"`
 		Password string `json:"password"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	user, err := s.store.RegisterUser(input.Name, input.Password)
+	user, err := s.store.createUser(input.Name, input.Password, false, true, input.Invite)
 	if err != nil {
 		status := http.StatusBadRequest
 		if err.Error() == "registration is closed" {
@@ -217,7 +215,10 @@ func (s *HTTPServer) publicRegistration(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "registration status unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"open": open})
+	s.store.mu.Lock()
+	mode := s.store.state.Mode
+	s.store.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"open": open, "mode": mode})
 }
 
 func (s *HTTPServer) changePassword(w http.ResponseWriter, r *http.Request) {
@@ -282,40 +283,23 @@ func (s *HTTPServer) registration(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"open": input.Open})
 }
 
-func (s *HTTPServer) issueKey(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Role string `json:"role"`
-	}
-	if !readJSON(w, r, &input) {
-		return
-	}
-	token, expires, err := s.store.IssueEnrollmentKey(currentUser(r).ID, input.Role)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "expires_at": expires, "single_use": true})
-}
-
 func (s *HTTPServer) enroll(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Token        string `json:"token"`
-		Name         string `json:"name"`
-		PublicKey    string `json:"public_key"`
-		EndpointHost string `json:"endpoint_host"`
+		Token     string `json:"token"`
+		Name      string `json:"name"`
+		PublicKey string `json:"public_key"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	endpoint := ""
-	if input.EndpointHost != "" {
-		if !validEndpointHost(input.EndpointHost) {
-			writeError(w, http.StatusBadRequest, "endpoint_host must be a reachable host or IP address")
-			return
-		}
-		endpoint = net.JoinHostPort(input.EndpointHost, strconv.Itoa(s.exitPort))
+	s.store.mu.Lock()
+	role := s.store.state.Keys[tokenHash(input.Token)].Role
+	s.store.mu.Unlock()
+	if role != "exit" {
+		writeError(w, 401, "exit authorization required")
+		return
 	}
-	node, deviceToken, err := s.store.Enroll(input.Token, input.Name, input.PublicKey, endpoint)
+	node, deviceToken, err := s.store.Enroll(input.Token, input.Name, input.PublicKey, "")
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return
@@ -423,8 +407,9 @@ func (s *HTTPServer) connect(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &input) {
 		return
 	}
-	if err := s.store.SelectExit(currentUser(r), input.ClientID, input.ExitID); err != nil {
-		writeError(w, http.StatusConflict, "device or approved online exit is unavailable")
+	ticket, err := s.store.selectRelay(currentUser(r), bearer(r), input.ClientID, input.ExitID, s.exitPort)
+	if err != nil {
+		writeError(w, 409, err.Error())
 		return
 	}
 	client, err := s.findNode(input.ClientID)
@@ -444,7 +429,7 @@ func (s *HTTPServer) connect(w http.ResponseWriter, r *http.Request) {
 	} else if s.selectRoute != nil {
 		status = "connected"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": status, "exit": exit, "client_address": client.Address, "client_address6": client.Address6, "mode": "global"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": status, "exit": exit, "client_address": client.Address, "client_address6": client.Address6, "relay": ticket, "mode": "global"})
 }
 
 func (s *HTTPServer) findNode(id int64) (Node, error) {

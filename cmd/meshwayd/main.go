@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -13,6 +15,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "admin-reset" {
+		resetAdmin()
+		return
+	}
+	if len(os.Args) > 1 {
+		log.Fatal("usage: meshwayd [admin-reset]")
+	}
 	state := env("MESHWAY_STATE", "/var/lib/meshway")
 	if err := os.MkdirAll(state, 0700); err != nil {
 		log.Fatal("create state directory")
@@ -25,11 +34,12 @@ func main() {
 	if _, err := store.BootstrapAdminWithPassword(env("MESHWAY_BOOTSTRAP_PASSWORD", "admin")); err != nil {
 		log.Fatal("bootstrap administrator")
 	}
-	exitPortText := env("MESHWAY_EXIT_PORT", "51901")
+	exitPortText := env("MESHWAY_RELAY_PORT", "51901")
 	exitPort, err := strconv.Atoi(exitPortText)
 	if err != nil || exitPort < 1 || exitPort > 65535 {
-		log.Fatal("MESHWAY_EXIT_PORT must be between 1 and 65535")
+		log.Fatal("MESHWAY_RELAY_PORT must be between 1 and 65535")
 	}
+	go store.SyncRelay(context.Background(), env("MESHWAY_RELAY_SOCKET", "/run/meshway-relay/control.sock"))
 	api := control.NewHTTPServerWithExitPort(store, nil, exitPort)
 	server := &http.Server{Addr: env("MESHWAY_LISTEN", "127.0.0.1:19444"), Handler: newHandler(env("MESHWAY_WEB_DIR", filepath.Join(filepath.Dir(os.Args[0]), "web")), api.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Printf("Meshway API listening on %s", server.Addr)
@@ -74,4 +84,35 @@ func headers(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func resetAdmin() {
+	state := env("MESHWAY_STATE", "/var/lib/meshway")
+	path := filepath.Join(state, "meshway.json")
+	if _, err := os.Stat(path); err != nil {
+		log.Fatal("read account database")
+	}
+	password := os.Getenv("MESHWAY_ADMIN_PASSWORD")
+	if path := os.Getenv("MESHWAY_ADMIN_PASSWORD_FILE"); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatal("read administrator password file")
+		}
+		password = strings.TrimRight(string(data), "\r\n")
+	}
+	if password == "" {
+		log.Fatal("set MESHWAY_ADMIN_PASSWORD_FILE for offline administrator recovery")
+	}
+	store, err := control.OpenStore(path)
+	if err != nil {
+		log.Fatal("open account database")
+	}
+	if err = store.ResetAdminPassword("admin", password); err != nil {
+		store.Close()
+		log.Fatal("reset administrator password")
+	}
+	if err = store.Close(); err != nil {
+		log.Fatal("close account database")
+	}
+	fmt.Println("Administrator password reset. Sign in once and change the temporary password in the portal.")
 }

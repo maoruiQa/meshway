@@ -17,13 +17,14 @@ import (
 	"strings"
 	"time"
 
-	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 	"meshway/internal/control"
+	"meshway/internal/relay"
+	"net"
 )
 
-func Run(ctx context.Context, server, token string, nodeID int64, privateKey, address, address6, listenPort string) error {
+func Run(ctx context.Context, server, token string, nodeID int64, privateKey, address, address6 string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("running a Meshway exit node requires root")
 	}
@@ -34,11 +35,12 @@ func Run(ctx context.Context, server, token string, nodeID int64, privateKey, ad
 	if err != nil || len(private) != 32 {
 		return errors.New("invalid WireGuard private key")
 	}
-	port, err := strconv.Atoi(listenPort)
-	if err != nil || port < 1 || port > 65535 {
-		return errors.New("exit endpoint must include a UDP port")
+	if _, e := net.InterfaceByName("Meshway"); e == nil {
+		return errors.New("disconnect the local VPN before sharing")
 	}
-	iface, err := tun.CreateTUN("MeshwayExit", 1380)
+	bind := relay.NewBind(server)
+	defer bind.Retain(nil)
+	iface, err := tun.CreateTUN("MeshwayExit", 1280)
 	if err != nil {
 		return fmt.Errorf("create exit tunnel: %w", err)
 	}
@@ -51,9 +53,9 @@ func Run(ctx context.Context, server, token string, nodeID int64, privateKey, ad
 		iface.Close()
 		return errors.New("invalid exit interface name")
 	}
-	engine := device.NewDevice(iface, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "meshway-exit: "))
+	engine := device.NewDevice(iface, bind, device.NewLogger(device.LogLevelError, "meshway-exit: "))
 	defer engine.Close()
-	if err := engine.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\n", hex.EncodeToString(private), port)); err != nil {
+	if err := engine.IpcSet(fmt.Sprintf("private_key=%s\n", hex.EncodeToString(private))); err != nil {
 		return fmt.Errorf("configure exit tunnel: %w", err)
 	}
 	if err := engine.Up(); err != nil {
@@ -65,15 +67,15 @@ func Run(ctx context.Context, server, token string, nodeID int64, privateKey, ad
 	}
 	defer cleanup()
 	client := &http.Client{Timeout: 12 * time.Second}
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	configuredPeers := map[string]bool{}
 	for {
-		if err := syncPeers(client, server, token, nodeID, engine, configuredPeers); err != nil {
+		if err := syncPeers(client, server, token, nodeID, engine, configuredPeers, bind); err != nil {
 			fmt.Fprintln(os.Stderr, "Meshway exit sync:", err)
 		}
 		if err := heartbeat(client, server, token, nodeID); err != nil {
-			fmt.Fprintln(os.Stderr, "Meshway exit heartbeat:", err)
+			return fmt.Errorf("exit stopped: %w", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -93,10 +95,10 @@ func enableForwarding(iface, address, address6 string, nodeID int64) (func(), er
 	if err := run("ip", "link", "set", "dev", iface, "up"); err != nil {
 		return nil, err
 	}
-	if err := run("ip", "route", "replace", "10.239.0.0/16", "dev", iface); err != nil {
+	if err := run("ip", "route", "add", "10.239.0.0/16", "dev", iface); err != nil {
 		return nil, err
 	}
-	if err := run("ip", "-6", "route", "replace", "fd42:6d65:7368:1::/64", "dev", iface); err != nil {
+	if err := run("ip", "-6", "route", "add", "fd42:6d65:7368:1::/64", "dev", iface); err != nil {
 		return nil, err
 	}
 	ipv4, err := output("sysctl", "-n", "net.ipv4.ip_forward")
@@ -120,6 +122,28 @@ func enableForwarding(iface, address, address6 string, nodeID int64) (func(), er
 	}
 	table := fmt.Sprintf("meshway_%d_%d", nodeID, os.Getpid())
 	if err := run("nft", "add", "table", "inet", table); err != nil {
+		restoreForwarding()
+		return nil, err
+	}
+	if err := run("nft", "add", "chain", "inet", table, "forward", "{", "type", "filter", "hook", "forward", "priority", "filter", ";", "policy", "accept", ";", "}"); err != nil {
+		_ = run("nft", "delete", "table", "inet", table)
+		restoreForwarding()
+		return nil, err
+	}
+	for _, rule := range [][]string{{"oifname", iface, "drop"}, {"ip", "daddr", "{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 }", "drop"}, {"ip6", "daddr", "{ ::1, fc00::/7, fe80::/10, ff00::/8 }", "drop"}} {
+		if err := run("nft", append([]string{"add", "rule", "inet", table, "forward", "iifname", iface}, rule...)...); err != nil {
+			_ = run("nft", "delete", "table", "inet", table)
+			restoreForwarding()
+			return nil, err
+		}
+	}
+	if err := run("nft", "add", "chain", "inet", table, "input", "{", "type", "filter", "hook", "input", "priority", "filter", ";", "policy", "accept", ";", "}"); err != nil {
+		_ = run("nft", "delete", "table", "inet", table)
+		restoreForwarding()
+		return nil, err
+	}
+	if err := run("nft", "add", "rule", "inet", table, "input", "iifname", iface, "drop"); err != nil {
+		_ = run("nft", "delete", "table", "inet", table)
 		restoreForwarding()
 		return nil, err
 	}
@@ -147,7 +171,7 @@ func enableForwarding(iface, address, address6 string, nodeID int64) (func(), er
 	}, nil
 }
 
-func syncPeers(client *http.Client, server, token string, nodeID int64, engine *device.Device, configuredPeers map[string]bool) error {
+func syncPeers(client *http.Client, server, token string, nodeID int64, engine *device.Device, configuredPeers map[string]bool, bind *relay.Bind) error {
 	request, err := http.NewRequest(http.MethodGet, server+"/api/v1/exit/peers?node_id="+strconv.FormatInt(nodeID, 10), nil)
 	if err != nil {
 		return err
@@ -172,38 +196,26 @@ func syncPeers(client *http.Client, server, token string, nodeID int64, engine *
 	if err := json.NewDecoder(response.Body).Decode(&peers); err != nil {
 		return err
 	}
-	var config strings.Builder
-	if configuredPeers == nil {
-		return errors.New("peer state is unavailable")
+	prepared, config, err := prepareExitPeers(nodeID, peers, configuredPeers)
+	if err != nil {
+		return err
 	}
-	currentPeers := make(map[string]bool, len(peers))
-	for _, peer := range peers {
-		key, err := base64.StdEncoding.DecodeString(peer.PublicKey)
-		if err != nil || len(key) != 32 {
-			return errors.New("control service sent an invalid peer key")
+	keep := make(map[string]bool, len(prepared))
+	for _, peer := range prepared {
+		if _, err := bind.Set(peer.virtual, peer.ticket); err != nil {
+			return err
 		}
-		keyHex := hex.EncodeToString(key)
-		currentPeers[keyHex] = true
-		fmt.Fprintf(&config, "public_key=%s\n", keyHex)
-		if configuredPeers[keyHex] {
-			config.WriteString("update_only=true\nreplace_allowed_ips=true\n")
-		}
-		fmt.Fprintf(&config, "allowed_ip=%s/32\nallowed_ip=%s/128\n", peer.Address, peer.Address6)
+		keep[peer.virtual] = true
 	}
-	for key := range configuredPeers {
-		if !currentPeers[key] {
-			fmt.Fprintf(&config, "public_key=%s\nremove=true\n", key)
-		}
-	}
-	config.WriteString("\n")
-	if err := engine.IpcSet(config.String()); err != nil {
+	if err := engine.IpcSet(config); err != nil {
 		return err
 	}
 	for key := range configuredPeers {
 		delete(configuredPeers, key)
 	}
-	for key := range currentPeers {
-		configuredPeers[key] = true
+	bind.Retain(keep)
+	for _, peer := range prepared {
+		configuredPeers[peer.keyHex] = true
 	}
 	return nil
 }

@@ -183,3 +183,35 @@ func testWireGuardKey(t *testing.T) string {
 	}
 	return base64.StdEncoding.EncodeToString(key)
 }
+
+func TestResetAdminPasswordRequiresExistingAdminAndInvalidatesSessions(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err = store.BootstrapAdmin(); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ResetAdminPassword("missing", "long-test-password"); err == nil {
+		t.Fatal("reset created a missing administrator")
+	}
+	_, _, _, err = store.Authenticate("admin", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, _, err := store.Authenticate("admin", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ResetAdminPassword("admin", "temporary-password-2027"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.UserForToken(token); err == nil {
+		t.Fatal("reset left an existing session valid")
+	}
+	account, _, _, err := store.Authenticate("admin", "temporary-password-2027")
+	if err != nil || !account.MustChange {
+		t.Fatal("reset did not require password change", err)
+	}
+}

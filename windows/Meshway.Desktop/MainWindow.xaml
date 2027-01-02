@@ -1,51 +1,44 @@
-<Window x:Class="Meshway.Desktop.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Meshway" Width="680" Height="540" MinWidth="560" MinHeight="440" Background="#F4F6F5" Foreground="#1E2933" WindowStartupLocation="CenterScreen">
-  <Grid Margin="22">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <DockPanel Margin="0,0,0,18">
-      <TextBlock Text="Meshway" FontSize="22" FontWeight="SemiBold" Foreground="#176B57" />
-      <TextBlock x:Name="AccountLabel" DockPanel.Dock="Right" VerticalAlignment="Center" Foreground="#52615C" />
-    </DockPanel>
-    <Border Grid.Row="1" Background="White" BorderBrush="#DCE3E0" BorderThickness="1" CornerRadius="5" Padding="20">
-      <Grid>
-        <StackPanel x:Name="LoginPanel" MaxWidth="380" HorizontalAlignment="Center" VerticalAlignment="Center">
-          <TextBlock Text="登录 Meshway" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,16" />
-          <TextBlock Text="服务器 HTTPS 地址" />
-          <TextBox x:Name="ServerBox" />
-          <TextBlock Text="用户名" />
-          <TextBox x:Name="UserBox" />
-          <TextBlock Text="密码" />
-          <PasswordBox x:Name="PasswordBox" />
-          <Button Content="登录" Width="100" HorizontalAlignment="Left" Click="Login_Click" />
-          <Button Content="创建普通账号" Width="150" HorizontalAlignment="Left" Margin="0,8,0,0" Click="Register_Click" />
-        </StackPanel>
-        <StackPanel x:Name="HomePanel" Visibility="Collapsed">
-          <DockPanel Margin="0,0,0,16"><TextBlock Text="全局连接" FontSize="20" FontWeight="SemiBold" /><Button Content="退出账号" DockPanel.Dock="Right" Click="Logout_Click" /></DockPanel>
-          <TextBlock Text="在线出口节点" />
-          <ComboBox x:Name="ExitBox" MinHeight="36" Margin="0,4,0,14" DisplayMemberPath="Label" SelectedValuePath="Id" />
-          <StackPanel Orientation="Horizontal">
-            <Button x:Name="ConnectButton" Content="连接" Width="88" Click="Connect_Click" />
-            <Button x:Name="DisconnectButton" Content="断开" Width="88" IsEnabled="False" Click="Disconnect_Click" />
-            <Button Content="刷新节点" Click="Refresh_Click" />
-          </StackPanel>
-          <Separator Margin="0,18,0,14" />
-          <TextBlock Text="添加本机" FontWeight="SemiBold" Margin="0,0,0,8" />
-          <DockPanel>
-            <TextBox x:Name="EnrollmentBox" MinWidth="300" Margin="0,0,8,0" ToolTip="一次性授权码" />
-            <Button Content="注册为客户端" Click="Enroll_Click" />
-          </DockPanel>
-          <Button Content="生成客户端授权码" Width="180" HorizontalAlignment="Left" Margin="0,10,0,0" Click="IssueKey_Click" />
-          <TextBlock x:Name="KeyLabel" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="#176B57" />
-        </StackPanel>
-        <StackPanel x:Name="ChangePanel" Visibility="Collapsed" MaxWidth="380" HorizontalAlignment="Center" VerticalAlignment="Center">
-          <TextBlock Text="更改临时密码" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,16" />
-          <TextBlock Text="新密码（12–128 位）" />
-          <PasswordBox x:Name="NewPasswordBox" />
-          <TextBlock Text="再次输入" />
-          <PasswordBox x:Name="ConfirmPasswordBox" />
-          <Button Content="更新密码" Width="110" HorizontalAlignment="Left" Click="ChangePassword_Click" />
-        </StackPanel>
-      </Grid>
-    </Border>
-    <TextBlock x:Name="StatusLabel" Grid.Row="2" Margin="0,14,0,0" Foreground="#52615C" TextWrapping="Wrap" />
-  </Grid>
+<Window x:Class="Meshway.Desktop.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="Meshway" WindowStartupLocation="CenterScreen" Width="520" Height="635" MinWidth="430" MinHeight="510" FontFamily="Microsoft YaHei UI" FontSize="14" Background="#F1F6F4" Foreground="#16332F">
+ <Window.Resources>
+  <Style TargetType="Button">
+   <Setter Property="Background" Value="#DDEFE9"/><Setter Property="Foreground" Value="#006B58"/>
+   <Setter Property="Cursor" Value="Hand"/><Setter Property="MinHeight" Value="42"/><Setter Property="Margin" Value="0,7,0,0"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Border Background="{TemplateBinding Background}" CornerRadius="11" Padding="14,8"><ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/></Border>
+    <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Opacity" Value="0.82"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger></ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Background" Value="#006B58"/><Setter Property="Foreground" Value="White"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Height" Value="50"/></Style>
+ </Window.Resources>
+ <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="32,30" MaxWidth="470">
+  <TextBlock Text="Meshway" FontWeight="Bold" FontSize="25" Foreground="#006B58" Margin="2,0,0,22"/>
+  <Border CornerRadius="20" Background="White" Padding="26"><Grid>
+   <StackPanel x:Name="LoginPanel">
+    <TextBlock Text="登录到你的网络" FontWeight="Bold" FontSize="23" Margin="0,0,0,18"/>
+    <TextBlock Text="服务器地址（域名:端口）"/><TextBox x:Name="ServerBox"/>
+    <TextBlock Text="用户名"/><TextBox x:Name="UserBox"/>
+    <TextBlock Text="密码"/><PasswordBox x:Name="PasswordBox"/>
+    <Button Style="{StaticResource Primary}" Content="登录" Click="Login_Click" IsDefault="True"/>
+    <Button Content="在服务器网页注册 ↗" Click="Register_Click"/>
+   </StackPanel>
+   <StackPanel x:Name="ChangePanel" Visibility="Collapsed">
+    <TextBlock Text="设置新密码" FontSize="22" Margin="0,0,0,18"/>
+    <TextBlock Text="新密码（12–128 位）"/><PasswordBox x:Name="NewPasswordBox"/>
+    <TextBlock Text="确认新密码"/><PasswordBox x:Name="ConfirmPasswordBox"/>
+    <Button Style="{StaticResource Primary}" Content="更新密码" Click="ChangePassword_Click"/>
+   </StackPanel>
+   <StackPanel x:Name="HomePanel" Visibility="Collapsed">
+    <TextBlock x:Name="AccountLabel" Foreground="#55716C" TextTrimming="CharacterEllipsis"/>
+    <TextBlock Name="StateLabel" Text="未连接" FontWeight="Bold" FontSize="32" Margin="0,18,0,5"/>
+    <TextBlock Text="全局模式   /   IPv4 + IPv6" Foreground="#006B58" Margin="0,0,0,22"/>
+    <TextBlock Text="出口节点"/><ComboBox Name="ExitBox" DisplayMemberPath="Label" Padding="10" Margin="0,6,0,12"/>
+    <Button Name="ConnectButton" Style="{StaticResource Primary}" Content="连接" Click="Connect_Click"/>
+    <Button Name="DisconnectButton" Style="{StaticResource Primary}" Background="#9A443B" Content="断开连接" Click="Disconnect_Click" Visibility="Collapsed"/>
+    <UniformGrid Columns="2"><Button x:Name="RefreshButton" Content="刷新节点" Margin="0,8,4,0" Click="Refresh_Click"/><Button Content="退出账号" Margin="4,8,0,0" Click="Logout_Click"/></UniformGrid>
+   </StackPanel>
+  </Grid></Border>
+  <TextBlock x:Name="StatusLabel" Text="只需登录一次，下次打开即可选择出口。" Margin="6,16,6,0" TextWrapping="Wrap" Foreground="#46635E"/>
+ </StackPanel></ScrollViewer>
 </Window>

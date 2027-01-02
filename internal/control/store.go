@@ -11,12 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
+	"meshway/internal/relay"
 	"net/netip"
 	"os"
 	"regexp"
 	"sort"
-	"strconv"
+
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +30,7 @@ type Store struct {
 	mu    sync.Mutex
 	path  string
 	state persistedState
+	live  map[int64]*lease
 }
 
 type persistedState struct {
@@ -41,6 +42,9 @@ type persistedState struct {
 	Nodes        map[int64]Node           `json:"nodes"`
 	NodeTokens   map[int64]string         `json:"node_tokens"`
 	Routes       map[int64]int64          `json:"routes"`
+	Mode         string                   `json:"mode"`
+	Invites      map[string]Invite        `json:"invites"`
+	Groups       map[string]Limits        `json:"groups"`
 	Registration bool                     `json:"registration_open"`
 }
 
@@ -51,6 +55,7 @@ type storedUser struct {
 }
 
 type session struct {
+	Device    int64 `json:"device,omitempty"`
 	UserID    int64 `json:"user_id"`
 	ExpiresAt int64 `json:"expires_at"`
 }
@@ -63,28 +68,35 @@ type enrollmentKey struct {
 }
 
 type User struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Admin      bool   `json:"admin"`
-	MustChange bool   `json:"must_change_password"`
+	Disabled   bool    `json:"disabled"`
+	Group      string  `json:"group"`
+	Override   *Limits `json:"override,omitempty"`
+	ID         int64   `json:"id"`
+	Name       string  `json:"name"`
+	Admin      bool    `json:"admin"`
+	MustChange bool    `json:"must_change_password"`
 }
 
 type Node struct {
-	ID        int64     `json:"id"`
-	UserID    int64     `json:"user_id"`
-	Name      string    `json:"name"`
-	Role      string    `json:"role"`
-	PublicKey string    `json:"public_key"`
-	Endpoint  string    `json:"endpoint"`
-	Address   string    `json:"address"`
-	Address6  string    `json:"address6"`
-	Approved  bool      `json:"approved"`
-	Online    bool      `json:"online"`
-	LastSeen  time.Time `json:"last_seen"`
+	Relay     *relay.Ticket `json:"relay,omitempty"`
+	Note      string        `json:"note"`
+	Load      int           `json:"load"`
+	ID        int64         `json:"id"`
+	UserID    int64         `json:"user_id"`
+	Name      string        `json:"name"`
+	Role      string        `json:"role"`
+	PublicKey string        `json:"public_key"`
+	Endpoint  string        `json:"-"`
+	Address   string        `json:"address"`
+	Address6  string        `json:"address6"`
+	Approved  bool          `json:"approved"`
+	Online    bool          `json:"online"`
+	LastSeen  time.Time     `json:"last_seen"`
 }
 
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, state: newState()}
+	s := &Store{path: path, state: newState(), live: map[int64]*lease{}}
+	s.state.normalize()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -96,6 +108,11 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("decode Meshway state: %w", err)
 	}
 	s.state.normalize()
+	s.state.Routes = map[int64]int64{}
+	for id, n := range s.state.Nodes {
+		n.LastSeen = time.Time{}
+		s.state.Nodes[id] = n
+	}
 	return s, nil
 }
 
@@ -104,6 +121,24 @@ func newState() persistedState {
 }
 
 func (s *persistedState) normalize() {
+	if s.Groups == nil {
+		s.Groups = map[string]Limits{"default": {}}
+	}
+	if s.Invites == nil {
+		s.Invites = map[string]Invite{}
+	}
+	if s.Mode == "" {
+		s.Mode = "closed"
+		if s.Registration {
+			s.Mode = "public"
+		}
+	}
+	for name, u := range s.Users {
+		if u.Group == "" {
+			u.Group = "default"
+			s.Users[name] = u
+		}
+	}
 	if s.NextUserID < 1 {
 		s.NextUserID = 1
 	}
@@ -165,10 +200,37 @@ func (s *Store) BootstrapAdminWithPassword(password string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	user := User{ID: s.state.NextUserID, Name: "admin", Admin: true, MustChange: true}
+	user := User{Group: "default", ID: s.state.NextUserID, Name: "admin", Admin: true, MustChange: true}
 	s.state.NextUserID++
 	s.state.Users[user.Name] = storedUser{User: user, PasswordHash: hash, CreatedAt: time.Now().Unix()}
 	return true, s.save()
+}
+
+// ResetAdminPassword is for an offline local recovery command. It never creates an administrator.
+func (s *Store) ResetAdminPassword(name, password string) error {
+	if password != "admin" && (len([]rune(password)) < 12 || len([]rune(password)) > 128) {
+		return errors.New("temporary password must be admin or 12-128 characters")
+	}
+	hash, err := hashPassword(password)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user, ok := s.state.Users[name]
+	if !ok || !user.Admin {
+		return errors.New("administrator not found")
+	}
+	s.invalidate(user.ID, false)
+	for token, session := range s.state.Sessions {
+		if session.UserID == user.ID {
+			delete(s.state.Sessions, token)
+		}
+	}
+	user.PasswordHash = hash
+	user.MustChange = true
+	s.state.Users[name] = user
+	return s.save()
 }
 
 func (s *Store) CreateUser(name, password string, admin bool) (User, error) {
@@ -179,7 +241,7 @@ func (s *Store) RegisterUser(name, password string) (User, error) {
 	return s.createUser(name, password, false, true)
 }
 
-func (s *Store) createUser(name, password string, admin, public bool) (User, error) {
+func (s *Store) createUser(name, password string, admin, public bool, invitation ...string) (User, error) {
 	if !usernamePattern.MatchString(name) {
 		return User{}, errors.New("username must be 4-32 lowercase letters, digits, or hyphens")
 	}
@@ -192,16 +254,35 @@ func (s *Store) createUser(name, password string, admin, public bool) (User, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if public && !s.state.Registration {
+	var ik string
+	if public && s.state.Mode == "invite" && len(invitation) == 1 {
+		ik = tokenHash(invitation[0])
+		i, ok := s.state.Invites[ik]
+		if !ok || i.Revoked || i.Expires != 0 && i.Expires <= time.Now().Unix() || i.Max > 0 && i.Used >= i.Max {
+			return User{}, errors.New("invitation expired or unavailable")
+		}
+	} else if public && s.state.Mode != "public" {
 		return User{}, errors.New("registration is closed")
 	}
 	if _, exists := s.state.Users[name]; exists {
 		return User{}, errors.New("username already exists")
 	}
-	user := User{ID: s.state.NextUserID, Name: name, Admin: admin}
+	user := User{Group: "default", ID: s.state.NextUserID, Name: name, Admin: admin}
 	s.state.NextUserID++
 	s.state.Users[name] = storedUser{User: user, PasswordHash: hash, CreatedAt: time.Now().Unix()}
+	if ik != "" {
+		i := s.state.Invites[ik]
+		i.Used++
+		s.state.Invites[ik] = i
+	}
 	if err := s.save(); err != nil {
+		delete(s.state.Users, name)
+		s.state.NextUserID--
+		if ik != "" {
+			i := s.state.Invites[ik]
+			i.Used--
+			s.state.Invites[ik] = i
+		}
 		return User{}, err
 	}
 	return user, nil
@@ -211,7 +292,7 @@ func (s *Store) Authenticate(name, password string) (User, string, time.Time, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	user, ok := s.state.Users[name]
-	if !ok || !checkPassword(user.PasswordHash, password) {
+	if !ok || user.Disabled || !checkPassword(user.PasswordHash, password) {
 		return User{}, "", time.Time{}, errors.New("invalid username or password")
 	}
 	plain, err := randomToken()
@@ -230,11 +311,11 @@ func (s *Store) UserForToken(token string) (User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session, ok := s.state.Sessions[tokenHash(token)]
-	if !ok || session.ExpiresAt <= time.Now().Unix() {
+	if !ok || session.ExpiresAt != 0 && session.ExpiresAt <= time.Now().Unix() {
 		return User{}, errors.New("session expired")
 	}
 	for _, user := range s.state.Users {
-		if user.ID == session.UserID {
+		if user.ID == session.UserID && !user.Disabled {
 			return user.User, nil
 		}
 	}
@@ -244,7 +325,11 @@ func (s *Store) UserForToken(token string) (User, error) {
 func (s *Store) Logout(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.state.Sessions, tokenHash(token))
+	k := tokenHash(token)
+	if d := s.state.Sessions[k].Device; d != 0 {
+		s.drop(d)
+	}
+	delete(s.state.Sessions, k)
 	return s.save()
 }
 
@@ -275,6 +360,7 @@ func (s *Store) ChangePassword(userID int64, current, next string) error {
 	if !found {
 		return errors.New("unknown user")
 	}
+	s.invalidate(userID, false)
 	for key, item := range s.state.Sessions {
 		if item.UserID == userID {
 			delete(s.state.Sessions, key)
@@ -293,6 +379,10 @@ func (s *Store) SetRegistration(open bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Registration = open
+	s.state.Mode = "closed"
+	if open {
+		s.state.Mode = "public"
+	}
 	return s.save()
 }
 
@@ -343,12 +433,9 @@ func (s *Store) Enroll(token, name, publicKey, endpoint string) (Node, string, e
 	if !ok || enrollment.Used || enrollment.Expires <= time.Now().Unix() {
 		return Node{}, "", errors.New("enrollment key is invalid, expired, or already used")
 	}
-	if enrollment.Role == "exit" {
-		host, portText, err := net.SplitHostPort(endpoint)
-		port, portErr := strconv.Atoi(portText)
-		if err != nil || host == "" || portErr != nil || port < 1 || port > 65535 {
-			return Node{}, "", errors.New("exit nodes must advertise a reachable UDP endpoint")
-		}
+	endpoint = ""
+	if !s.enabled(enrollment.UserID) {
+		return Node{}, "", errors.New("account unavailable")
 	}
 	for _, node := range s.state.Nodes {
 		if node.PublicKey == publicKey {
@@ -363,7 +450,7 @@ func (s *Store) Enroll(token, name, publicKey, endpoint string) (Node, string, e
 	if err != nil {
 		return Node{}, "", err
 	}
-	now := time.Now()
+	now := time.Time{}
 	node := Node{ID: s.state.NextNodeID, UserID: enrollment.UserID, Name: name, Role: enrollment.Role, PublicKey: publicKey, Endpoint: endpoint, Address: address, Address6: address6, LastSeen: now}
 	s.state.NextNodeID++
 	s.state.Nodes[node.ID] = node
@@ -402,12 +489,12 @@ func (s *Store) Heartbeat(nodeID int64, token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	node, ok := s.state.Nodes[nodeID]
-	if !ok || s.state.NodeTokens[nodeID] != tokenHash(token) {
+	if !ok || !s.enabled(node.UserID) || s.state.NodeTokens[nodeID] != tokenHash(token) {
 		return errors.New("unknown device token")
 	}
 	node.LastSeen = time.Now()
 	s.state.Nodes[nodeID] = node
-	return s.save()
+	return nil
 }
 
 func (s *Store) Nodes(user User) ([]Node, error) {
@@ -418,7 +505,12 @@ func (s *Store) Nodes(user User) ([]Node, error) {
 		if !user.Admin && node.UserID != user.ID && !(node.Role == "exit" && node.Approved) {
 			continue
 		}
-		node.Online = time.Since(node.LastSeen) < 45*time.Second
+		node.Online = s.enabled(node.UserID) && time.Since(node.LastSeen) < 18*time.Second
+		for _, l := range s.live {
+			if l.Exit == node.ID && l.Stats.Active {
+				node.Load++
+			}
+		}
 		nodes = append(nodes, node)
 	}
 	sort.Slice(nodes, func(i, j int) bool {
@@ -449,6 +541,7 @@ func (s *Store) RevokeNode(user User, id int64) error {
 	if !ok || (!user.Admin && node.UserID != user.ID) {
 		return errors.New("device not found")
 	}
+	s.drop(id)
 	delete(s.state.Nodes, id)
 	delete(s.state.NodeTokens, id)
 	delete(s.state.Routes, id)
@@ -479,7 +572,12 @@ func (s *Store) FindNode(id int64) (Node, error) {
 	if !ok {
 		return Node{}, errors.New("node missing")
 	}
-	node.Online = time.Since(node.LastSeen) < 45*time.Second
+	node.Online = s.enabled(node.UserID) && time.Since(node.LastSeen) < 18*time.Second
+	for _, l := range s.live {
+		if l.Exit == node.ID && l.Stats.Active {
+			node.Load++
+		}
+	}
 	return node, nil
 }
 
@@ -487,7 +585,7 @@ func (s *Store) ExitPeers(exitID int64, token string) ([]Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	exit, ok := s.state.Nodes[exitID]
-	if !ok || exit.Role != "exit" || !exit.Approved || s.state.NodeTokens[exitID] != tokenHash(token) {
+	if !ok || exit.Role != "exit" || !s.enabled(exit.UserID) || !exit.Approved || s.state.NodeTokens[exitID] != tokenHash(token) {
 		return nil, errors.New("unknown exit node token")
 	}
 	peers := []Node{}
@@ -496,6 +594,10 @@ func (s *Store) ExitPeers(exitID int64, token string) ([]Node, error) {
 			continue
 		}
 		if client, ok := s.state.Nodes[clientID]; ok && client.Role == "client" && time.Since(client.LastSeen) < 45*time.Second {
+			if l := s.live[clientID]; l != nil {
+				t := l.Rule.Exit
+				client.Relay = &t
+			}
 			peers = append(peers, client)
 		}
 	}

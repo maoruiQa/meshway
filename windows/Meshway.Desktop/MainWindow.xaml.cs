@@ -12,7 +12,7 @@ namespace Meshway.Desktop;
 public partial class MainWindow : Window
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(15) };
     private readonly string _profilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Meshway", "profile.json");
     private Profile _profile = new();
     private string _currentPassword = "";
@@ -49,44 +49,78 @@ public partial class MainWindow : Window
             if (!string.IsNullOrWhiteSpace(_profile.UserName)) UserBox.Text = _profile.UserName;
         }
         catch (Exception error) { StatusLabel.Text = "本地配置无法读取：" + error.Message; }
+        if (_profile.Role == "client" && _profile.AccessToken.Length > 0 && _profile.Version == 2)
+            Loaded += async (_, _) => { try { await ShowHome(); } catch (Exception e) { StatusLabel.Text = e.Message; } };
+    }
+
+    private string ServerOrigin()
+    {
+        var value = ServerBox.Text.Trim().TrimEnd('/');
+        if (!value.Contains("://")) value = "https://" + value;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo != "" || uri.Host == "" || uri.PathAndQuery != "/" || uri.Fragment != "")
+            throw new InvalidOperationException("请填写 HTTPS 服务器地址。");
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
+    private void Register_Click(object sender, RoutedEventArgs e)
+    {
+        try { Process.Start(new ProcessStartInfo(ServerOrigin()) { UseShellExecute = true }); }
+        catch (Exception error) { StatusLabel.Text = error.Message; }
     }
 
     private async void Login_Click(object sender, RoutedEventArgs e)
     {
+        LoginPanel.IsEnabled = false;
         try
         {
-            var server = ServerBox.Text.Trim().TrimEnd('/');
-            if (!Uri.TryCreate(server, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
-                throw new InvalidOperationException("控制服务器必须使用 HTTPS。");
+            var server = ServerOrigin();
             var password = PasswordBox.Password;
+            StatusLabel.Text = "正在登录…";
             var result = await Post<LoginResult>(server, "/api/v1/auth/login", null, new { name = UserBox.Text.Trim(), password });
-            _profile.Server = server;
-            _profile.UserName = result.User.Name;
+            PasswordBox.Clear();
+            var reuse = _profile.Server == server && _profile.UserName == result.User.Name && _profile.NodeId > 0 && _profile.PrivateKey.Length > 0 && _profile.DeviceToken.Length > 0;
+            if (!reuse) _profile = new Profile { Server = server, UserName = result.User.Name };
             _profile.AccessToken = result.AccessToken;
-            _currentPassword = password;
             if (result.User.MustChangePassword)
             {
+                _currentPassword = password;
                 LoginPanel.Visibility = Visibility.Collapsed;
                 ChangePanel.Visibility = Visibility.Visible;
-                StatusLabel.Text = "首次登录需要更改临时密码。";
+                StatusLabel.Text = "请先更改临时密码。";
                 return;
             }
+            var keys = reuse
+                ? new KeyPair { PrivateKey = _profile.PrivateKey, PublicKey = _profile.PublicKey }
+                : await GenerateKeysAsync();
+            EnrollmentResult node;
+            try
+            {
+                var request = new { name = Environment.MachineName, public_key = keys.PublicKey, node_id = reuse ? _profile.NodeId : 0, device_token = reuse ? _profile.DeviceToken : "" };
+                node = await Post<EnrollmentResult>(server, "/api/v1/client", result.AccessToken, request);
+            }
+            catch (ApiException error) when (reuse && error.StatusCode == System.Net.HttpStatusCode.Conflict)
+            {
+                // The cached device was revoked. Enroll a fresh key instead of retrying the stale node forever.
+                reuse = false;
+                keys = await GenerateKeysAsync();
+                var request = new { name = Environment.MachineName, public_key = keys.PublicKey, node_id = 0L, device_token = "" };
+                node = await Post<EnrollmentResult>(server, "/api/v1/client", result.AccessToken, request);
+            }
+            _profile.Version = 2;
+            _profile.NodeId = node.Node.Id;
+            _profile.NodeName = node.Node.Name;
+            _profile.Role = node.Node.Role;
+            _profile.Address = node.Node.Address;
+            _profile.Address6 = node.Node.Address6;
+            _profile.PrivateKey = keys.PrivateKey;
+            _profile.PublicKey = keys.PublicKey;
+            _profile.DeviceToken = node.DeviceToken;
+            _profile.AccessToken = node.AccessToken;
+            await SaveProfile();
             await ShowHome();
         }
         catch (Exception error) { StatusLabel.Text = error.Message; }
-    }
-
-    private async void Register_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            var server = ServerBox.Text.Trim().TrimEnd('/');
-            if (!Uri.TryCreate(server, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
-                throw new InvalidOperationException("控制服务器必须使用 HTTPS。");
-            await Post<JsonElement>(server, "/api/v1/auth/register", null, new { name = UserBox.Text.Trim(), password = PasswordBox.Password });
-            StatusLabel.Text = "账号已创建，请登录。";
-        }
-        catch (Exception error) { StatusLabel.Text = error.Message; }
+        finally { LoginPanel.IsEnabled = true; }
     }
 
     private async void ChangePassword_Click(object sender, RoutedEventArgs e)
@@ -114,8 +148,7 @@ public partial class MainWindow : Window
         LoginPanel.Visibility = Visibility.Collapsed;
         ChangePanel.Visibility = Visibility.Collapsed;
         HomePanel.Visibility = Visibility.Visible;
-        AccountLabel.Text = _profile.UserName;
-        await SaveProfile();
+        AccountLabel.Text = _profile.UserName + "   ·   " + new Uri(_profile.Server).Authority;
         await RefreshNodes();
     }
 
@@ -127,62 +160,30 @@ public partial class MainWindow : Window
 
     private async Task RefreshNodes()
     {
-        var nodes = await Get<List<Node>>(_profile.Server, "/api/v1/nodes", _profile.AccessToken);
-        var exits = nodes.Where(node => node.Role == "exit" && node.Approved && node.Online && !string.IsNullOrWhiteSpace(node.Endpoint)).ToList();
-        ExitBox.ItemsSource = exits;
-        if (exits.Count > 0 && ExitBox.SelectedIndex < 0) ExitBox.SelectedIndex = 0;
-        StatusLabel.Text = exits.Count == 0 ? "当前没有已批准且在线的出口。" : "可用出口 " + exits.Count;
-    }
-
-    private async void IssueKey_Click(object sender, RoutedEventArgs e)
-    {
+        RefreshButton.IsEnabled = ConnectButton.IsEnabled = false;
         try
         {
-            var key = await Post<EnrollmentKey>(_profile.Server, "/api/v1/enrollment-keys", _profile.AccessToken, new { role = "client" });
-            KeyLabel.Text = key.Token + "\n10 分钟内使用一次";
-            EnrollmentBox.Text = key.Token;
+            StatusLabel.Text = "正在获取出口…";
+            var exits = await Get<List<Node>>(_profile.Server, "/api/v1/exits", _profile.AccessToken);
+            var previous = (ExitBox.SelectedItem as Node)?.Id ?? _profile.LastExit;
+            ExitBox.ItemsSource = exits;
+            ExitBox.SelectedItem = exits.Find(x => x.Id == previous) ?? exits.FirstOrDefault();
+            StatusLabel.Text = exits.Count == 0 ? "暂无已批准的在线出口，请稍后刷新。" : "已找到 " + exits.Count + " 个在线出口";
         }
-        catch (Exception error) { StatusLabel.Text = error.Message; }
+        catch (UnauthorizedAccessException) { await Forget(); StatusLabel.Text = "登录已失效，请重新登录。"; }
+        finally { RefreshButton.IsEnabled = true; ConnectButton.IsEnabled = ExitBox.SelectedItem != null; }
     }
 
-    private async void Enroll_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            var enrollment = EnrollmentBox.Text.Trim();
-            if (enrollment.Length < 32) throw new InvalidOperationException("请先粘贴一次性客户端授权码。");
-            var helper = HelperPath();
-            using var process = Process.Start(new ProcessStartInfo(helper, "keygen") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true })
-                ?? throw new InvalidOperationException("无法启动 Meshway 网络核心。");
-            var keyJson = await process.StandardOutput.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            if (process.ExitCode != 0) throw new InvalidOperationException("WireGuard 密钥生成失败。");
-            var keys = JsonSerializer.Deserialize<KeyPair>(keyJson, JsonOptions) ?? throw new InvalidOperationException("密钥生成结果无效。");
-            var node = await Post<EnrollmentResult>(_profile.Server, "/api/v1/nodes/enroll", "", new { token = enrollment, name = Environment.MachineName, public_key = keys.PublicKey, endpoint = "" });
-            _profile.NodeId = node.Node.Id;
-            _profile.NodeName = node.Node.Name;
-            _profile.Role = node.Node.Role;
-            _profile.Address = node.Node.Address;
-            _profile.Address6 = node.Node.Address6;
-            _profile.PrivateKey = keys.PrivateKey;
-            _profile.PublicKey = keys.PublicKey;
-            _profile.DeviceToken = node.DeviceToken;
-            await SaveProfile();
-            EnrollmentBox.Clear();
-            KeyLabel.Text = "客户端已注册。";
-            StatusLabel.Text = "设备已加入 Meshway。";
-            await RefreshNodes();
-        }
-        catch (Exception error) { StatusLabel.Text = error.Message; }
-    }
-
-    private void Connect_Click(object sender, RoutedEventArgs e)
+    private async void Connect_Click(object sender, RoutedEventArgs e)
     {
         try
         {
             if (_profile.NodeId <= 0 || _profile.Role != "client") throw new InvalidOperationException("请先注册本机客户端。");
             if (ExitBox.SelectedItem is not Node exit) throw new InvalidOperationException("没有可用出口节点。");
             if (_tunnel is { HasExited: false }) return;
+            HomePanel.IsEnabled = false;
+            _profile.LastExit = exit.Id;
+            await SaveProfile();
             var process = new Process
             {
                 StartInfo = new ProcessStartInfo(HelperPath(), "connect --exit " + exit.Id)
@@ -196,18 +197,27 @@ public partial class MainWindow : Window
             };
             _tunnelStopFile = Path.Combine(Path.GetTempPath(), "meshway-" + Guid.NewGuid().ToString("N") + ".stop");
             process.StartInfo.Environment["MESHWAY_STOP_FILE"] = _tunnelStopFile;
-            process.OutputDataReceived += (_, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) Dispatcher.Invoke(() => StatusLabel.Text = args.Data); };
-            process.ErrorDataReceived += (_, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) Dispatcher.Invoke(() => StatusLabel.Text = args.Data); };
+            process.OutputDataReceived += (_, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) Dispatcher.BeginInvoke(new Action(() => {
+                if (_tunnel != process) return;
+                var ok = args.Data.StartsWith("Connected");
+                StateLabel.Text = ok ? "已连接" : "等待线路响应";
+                StatusLabel.Text = ok ? "流量正通过 " + exit.Name + " 转发" : "隧道已保留，断开可恢复普通网络。";
+            })); };
+            process.ErrorDataReceived += (_, args) => { if (!string.IsNullOrWhiteSpace(args.Data)) Dispatcher.BeginInvoke(new Action(() => StatusLabel.Text = args.Data)); };
             if (!process.Start()) throw new InvalidOperationException("无法启动隧道。");
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             _tunnel = process;
-            ConnectButton.IsEnabled = false;
+            StateLabel.Text = "连接中";
+            ExitBox.IsEnabled = RefreshButton.IsEnabled = false;
+            ConnectButton.Visibility = Visibility.Collapsed;
+            DisconnectButton.Visibility = Visibility.Visible;
             DisconnectButton.IsEnabled = true;
             StatusLabel.Text = "正在连接 " + exit.Name + "…";
             _ = MonitorTunnelAsync(process);
         }
         catch (Exception error) { StatusLabel.Text = error.Message; }
+        finally { HomePanel.IsEnabled = true; }
     }
 
     private async void Disconnect_Click(object sender, RoutedEventArgs e)
@@ -248,14 +258,25 @@ public partial class MainWindow : Window
 
     private async void Logout_Click(object sender, RoutedEventArgs e)
     {
-        try { await Post<JsonElement>(_profile.Server, "/api/v1/auth/logout", _profile.AccessToken, new { }); }
-        catch { }
+        HomePanel.IsEnabled = false;
+        try {
+            await StopTunnelAsync();
+            try { await Post<JsonElement>(_profile.Server, "/api/v1/auth/logout", _profile.AccessToken, new { }); StatusLabel.Text = "已退出账号。"; }
+            catch { StatusLabel.Text = "已在本机退出，服务器未确认，请检查设备列表。"; }
+            await Forget();
+        } catch (Exception error) { StatusLabel.Text = error.Message; }
+        finally { HomePanel.IsEnabled = true; }
+    }
+
+    private async Task Forget()
+    {
         _profile.AccessToken = "";
+        _profile.LastExit = 0;
         await SaveProfile();
         AccountLabel.Text = "";
+        ExitBox.ItemsSource = null;
         HomePanel.Visibility = Visibility.Collapsed;
         LoginPanel.Visibility = Visibility.Visible;
-        StatusLabel.Text = "已退出账号。";
     }
 
     private void SetDisconnected(string message)
@@ -264,7 +285,10 @@ public partial class MainWindow : Window
         _tunnel = null;
         if (_tunnelStopFile is not null) File.Delete(_tunnelStopFile);
         _tunnelStopFile = null;
-        ConnectButton.IsEnabled = true;
+        StateLabel.Text = "未连接";
+        ConnectButton.Visibility = Visibility.Visible;
+        DisconnectButton.Visibility = Visibility.Collapsed;
+        ExitBox.IsEnabled = RefreshButton.IsEnabled = ConnectButton.IsEnabled = true;
         DisconnectButton.IsEnabled = false;
         StatusLabel.Text = message;
     }
@@ -274,6 +298,16 @@ public partial class MainWindow : Window
         var path = Path.Combine(AppContext.BaseDirectory, "meshway.exe");
         if (!File.Exists(path)) throw new FileNotFoundException("缺少随应用打包的 meshway.exe 网络核心。", path);
         return path;
+    }
+
+    private async Task<KeyPair> GenerateKeysAsync()
+    {
+        using var process = Process.Start(new ProcessStartInfo(HelperPath(), "keygen") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true })
+            ?? throw new InvalidOperationException("无法启动 Meshway 网络核心。");
+        var keyJson = await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        if (process.ExitCode != 0) throw new InvalidOperationException("WireGuard 密钥生成失败。");
+        return JsonSerializer.Deserialize<KeyPair>(keyJson, JsonOptions) ?? throw new InvalidOperationException("WireGuard 密钥无效。");
     }
 
     private async Task SaveProfile()
@@ -301,17 +335,25 @@ public partial class MainWindow : Window
 
     private static async Task<T> ReadResponse<T>(HttpResponseMessage response)
     {
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) throw new UnauthorizedAccessException("登录失效或账号密码不正确");
         var content = await response.Content.ReadAsStringAsync();
         if (!response.IsSuccessStatusCode)
         {
-            try { using var json = JsonDocument.Parse(content); throw new InvalidOperationException(json.RootElement.GetProperty("error").GetString() ?? response.ReasonPhrase); }
-            catch (JsonException) { throw new InvalidOperationException(response.ReasonPhrase); }
+            try { using var json = JsonDocument.Parse(content); throw new ApiException(response.StatusCode, json.RootElement.GetProperty("error").GetString() ?? response.ReasonPhrase ?? "请求失败"); }
+            catch (JsonException) { throw new ApiException(response.StatusCode, response.ReasonPhrase ?? "请求失败"); }
         }
         return JsonSerializer.Deserialize<T>(content, JsonOptions) ?? throw new InvalidOperationException("服务器响应为空。");
     }
 
+    private sealed class ApiException(System.Net.HttpStatusCode statusCode, string message) : Exception(message)
+    {
+        public System.Net.HttpStatusCode StatusCode { get; } = statusCode;
+    }
+
     private sealed class Profile
     {
+        [JsonPropertyName("version")] public int Version { get; set; }
+        [JsonPropertyName("last_exit")] public long LastExit { get; set; }
         [JsonPropertyName("server")] public string Server { get; set; } = "";
         [JsonPropertyName("user_name")] public string UserName { get; set; } = "";
         [JsonPropertyName("access_token")] public string AccessToken { get; set; } = "";
@@ -323,7 +365,6 @@ public partial class MainWindow : Window
         [JsonPropertyName("role")] public string Role { get; set; } = "";
         [JsonPropertyName("address")] public string Address { get; set; } = "";
         [JsonPropertyName("address6")] public string Address6 { get; set; } = "";
-        [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";
     }
 
     private sealed class ApiUser
@@ -341,12 +382,14 @@ public partial class MainWindow : Window
         [JsonPropertyName("id")] public long Id { get; set; }
         [JsonPropertyName("name")] public string Name { get; set; } = "";
         [JsonPropertyName("role")] public string Role { get; set; } = "";
-        [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";
         [JsonPropertyName("online")] public bool Online { get; set; }
         [JsonPropertyName("approved")] public bool Approved { get; set; }
-        public string Label => Name;
+        [JsonPropertyName("note")] public string Note { get; set; } = "";
+        [JsonPropertyName("load")] public int Load { get; set; }
+        [JsonPropertyName("address")] public string Address { get; set; } = "";
+        [JsonPropertyName("address6")] public string Address6 { get; set; } = "";
+        public string Label => $"{(Note.Length > 0 ? Note : Name)}   ·   {Load} 在线";
     }
-    private sealed class EnrollmentKey { [JsonPropertyName("token")] public string Token { get; set; } = ""; }
     private sealed class KeyPair
     {
         [JsonPropertyName("private_key")] public string PrivateKey { get; set; } = "";
@@ -354,6 +397,7 @@ public partial class MainWindow : Window
     }
     private sealed class EnrollmentResult
     {
+        [JsonPropertyName("access_token")] public string AccessToken { get; set; } = "";
         [JsonPropertyName("node")] public Node Node { get; set; } = new();
         [JsonPropertyName("device_token")] public string DeviceToken { get; set; } = "";
     }
