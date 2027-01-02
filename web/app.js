@@ -67,6 +67,29 @@ async function issue(role) {
   } catch (error) { notice(error.message, true); }
 }
 
+async function downloadExitScript() {
+  const endpoint = window.prompt("出口节点公网 UDP 地址（主机:端口）", "");
+  if (!endpoint) return;
+  try {
+    const response = await fetch("/api/v1/exit-script", {
+      method:"POST",
+      headers:{"Content-Type":"application/json", Authorization:"Bearer " + token},
+      body:JSON.stringify({server_url:window.location.origin, endpoint:endpoint.trim()})
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(detail.error || "脚本生成失败 (" + response.status + ")");
+    }
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "meshway-exit-linux.sh";
+    link.click();
+    URL.revokeObjectURL(link.href);
+    notice("出口脚本已下载；其中授权码 10 分钟有效且只能注册一次，请勿转发脚本。");
+  } catch (error) { notice(error.message, true); }
+}
+
 byId("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const data = Object.fromEntries(new FormData(event.currentTarget));
@@ -113,7 +136,7 @@ byId("password-form").addEventListener("submit", async (event) => {
 });
 
 byId("add-client").addEventListener("click", () => issue("client"));
-byId("add-exit").addEventListener("click", () => issue("exit"));
+byId("add-exit").addEventListener("click", downloadExitScript);
 byId("change-password").addEventListener("click", () => show("password-view"));
 byId("logout").addEventListener("click", async () => {
   try { await api("/auth/logout", {method:"POST", body:"{}"}); } catch { }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -40,6 +42,7 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/settings", s.auth(s.settings))
 	mux.HandleFunc("POST /api/v1/admin/registration", s.auth(s.registration))
 	mux.HandleFunc("POST /api/v1/enrollment-keys", s.auth(s.issueKey))
+	mux.HandleFunc("POST /api/v1/exit-script", s.auth(s.exitScript))
 	mux.HandleFunc("POST /api/v1/nodes/enroll", s.enroll)
 	mux.HandleFunc("POST /api/v1/nodes/heartbeat", s.heartbeat)
 	mux.HandleFunc("GET /api/v1/exit/peers", s.exitPeers)
@@ -49,6 +52,100 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/exits", s.auth(s.exits))
 	mux.HandleFunc("POST /api/v1/connect", s.auth(s.connect))
 	return mux
+}
+
+func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ServerURL string `json:"server_url"`
+		Endpoint  string `json:"endpoint"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	serverURL, err := url.Parse(strings.TrimRight(input.ServerURL, "/"))
+	if err != nil || serverURL.Scheme != "https" || serverURL.Host == "" || serverURL.Path != "" || serverURL.User != nil || serverURL.RawQuery != "" || serverURL.Fragment != "" {
+		writeError(w, http.StatusBadRequest, "server_url must be an HTTPS origin")
+		return
+	}
+	host, portText, err := net.SplitHostPort(input.Endpoint)
+	if err != nil || !validEndpointHost(host) {
+		writeError(w, http.StatusBadRequest, "endpoint must be a reachable UDP host:port")
+		return
+	}
+	port, portErr := strconv.Atoi(portText)
+	if portErr != nil || port < 1 || port > 65535 {
+		writeError(w, http.StatusBadRequest, "endpoint must include a valid UDP port")
+		return
+	}
+	user := currentUser(r)
+	key, _, err := s.store.IssueEnrollmentKey(user.ID, "exit")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not issue exit enrollment key")
+		return
+	}
+	script := generatedExitScript(strings.TrimRight(input.ServerURL, "/"), input.Endpoint, key)
+	w.Header().Set("Content-Type", "application/x-sh; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="meshway-exit-linux.sh"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, script)
+}
+
+func generatedExitScript(serverURL, endpoint, key string) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+server=%s
+endpoint=%s
+enrollment_token=%s
+name="$(hostname)"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+
+for command in curl sudo; do
+    command -v "$command" >/dev/null || { echo "Missing required command: $command" >&2; exit 1; }
+done
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+    echo 'This generated script currently supports Linux x86_64 only.' >&2
+    exit 1
+fi
+curl --fail --silent --show-error "$server/downloads/meshway-linux-amd64" -o "$tmp"
+sudo install -m 0755 "$tmp" /usr/local/bin/meshway
+rm -f "$tmp"
+trap - EXIT
+
+/usr/local/bin/meshway login --server "$server"
+MESHWAY_ENROLLMENT_TOKEN="$enrollment_token" /usr/local/bin/meshway enroll --role exit --name "$name" --endpoint "$endpoint"
+unset enrollment_token
+echo 'Exit node registered. An administrator must approve it before client use.'
+echo 'Starting the exit node now. Press Ctrl+C to stop; no startup service is installed.'
+sudo --preserve-env=HOME /usr/local/bin/meshway exit run
+`, shellQuote(serverURL), shellQuote(endpoint), shellQuote(key))
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+func validEndpointHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if len(host) < 1 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *HTTPServer) auth(next http.HandlerFunc) http.HandlerFunc {

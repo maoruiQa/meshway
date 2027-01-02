@@ -201,7 +201,10 @@ func enroll(cfg profile, configPath string, args []string) {
 	if *role == "exit" && *endpoint == "" {
 		*endpoint = readLine("Public UDP endpoint (host:port): ")
 	}
-	key := readSecret("One-time enrollment code: ")
+	key := strings.TrimSpace(os.Getenv("MESHWAY_ENROLLMENT_TOKEN"))
+	if key == "" {
+		key = readSecret("One-time enrollment code: ")
+	}
 	private, public, err := transport.NewKeyPair()
 	if err != nil {
 		fatal(err)

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +46,67 @@ func TestAuthRequiresTemporaryPasswordChangeAndAdminToggle(t *testing.T) {
 	}
 	requestJSON(t, client, server.URL, "/api/v1/admin/registration", auth.Token, map[string]bool{"open": true}, http.StatusOK, nil)
 	requestJSON(t, client, server.URL, "/api/v1/auth/register", "", map[string]any{"name": "alice", "password": "correct-horse-2027"}, http.StatusCreated, nil)
+}
+
+func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.BootstrapAdmin(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(NewHTTPServer(store, nil).Handler())
+	defer server.Close()
+	client := server.Client()
+
+	requestJSON(t, client, server.URL, "/api/v1/exit-script", "", map[string]string{"server_url": "https://vpn.example", "endpoint": "vpn.example:51900"}, http.StatusUnauthorized, nil)
+	login := requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]string{"name": "admin", "password": "admin"}, http.StatusOK, nil)
+	var auth struct {
+		Token string `json:"access_token"`
+	}
+	if err := json.Unmarshal(login, &auth); err != nil {
+		t.Fatal(err)
+	}
+	requestJSON(t, client, server.URL, "/api/v1/auth/change-password", auth.Token, map[string]string{"current": "admin", "new": "correct-horse-2027"}, http.StatusOK, nil)
+	login = requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]string{"name": "admin", "password": "correct-horse-2027"}, http.StatusOK, nil)
+	if err := json.Unmarshal(login, &auth); err != nil {
+		t.Fatal(err)
+	}
+	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "http://vpn.example", "endpoint": "vpn.example:51900"}, http.StatusBadRequest, nil)
+	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "https://vpn.example", "endpoint": "vpn.example:65536"}, http.StatusBadRequest, nil)
+
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/exit-script", strings.NewReader(`{"server_url":"https://vpn.example","endpoint":"vpn.example:51900"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+auth.Token)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.Contains(response.Header.Get("Content-Disposition"), "meshway-exit-linux.sh") || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected script response: status=%d headers=%v", response.StatusCode, response.Header)
+	}
+	var script bytes.Buffer
+	if _, err := script.ReadFrom(response.Body); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"server='https://vpn.example'", "endpoint='vpn.example:51900'", "enrollment_token='", "downloads/meshway-linux-amd64", "meshway exit run", "Press Ctrl+C", "administrator must approve"} {
+		if !strings.Contains(script.String(), expected) {
+			t.Errorf("generated script does not contain %q", expected)
+		}
+	}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		command := exec.Command(bash, "-n")
+		command.Stdin = bytes.NewReader(script.Bytes())
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("generated script has invalid bash syntax: %v: %s", err, output)
+		}
+	}
 }
 
 func requestJSON(t *testing.T, client *http.Client, baseURL, path, token string, body any, want int, result *[]byte) []byte {

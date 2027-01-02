@@ -43,6 +43,11 @@ func newHandler(webDir string, api http.Handler) http.Handler {
 	mux.HandleFunc("GET /assets/style.css", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, filepath.Join(webDir, "style.css"))
 	})
+	mux.HandleFunc("GET /downloads/meshway-linux-amd64", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="meshway-linux-amd64"`)
+		http.ServeFile(w, r, filepath.Join(filepath.Dir(webDir), "bin", "meshway"))
+	})
 	mux.Handle("/api/", api)
 	return headers(mux)
 }

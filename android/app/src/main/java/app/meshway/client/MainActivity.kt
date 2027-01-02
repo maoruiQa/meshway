@@ -73,7 +73,7 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(root) }
         val title = TextView(this).apply { text = "Meshway"; textSize = 24f; setTextColor(0xff176b57.toInt()) }
         root.addView(title, matchWrap())
-        serverInput = field("HTTPS control server", prefs.getString("server", "https://de.ikunhome.dpdns.org:9443") ?: "")
+        serverInput = field("HTTPS control server", prefs.getString("server", "") ?: "")
         nameInput = field("Username", prefs.getString("user", "") ?: "")
         passwordInput = field("Password", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         loginButton = button("Sign in") { signIn() }

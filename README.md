@@ -28,11 +28,11 @@ Build/publish from Windows with `deploy/publish.ps1`. It uses the existing SSH k
 
 The installer disables only the previous project units named `strato-control`, `strato-portal` and `strato-https` when present. It does not uninstall or stop the pre-existing `tailscaled`, OpenVPN, system Nginx, or unrelated services. Old Strato project files and state are left in place. It starts `meshway-control` and a separate Nginx instance on TCP 9443; it does not open firewall ports.
 
-After a successful deployment, open `https://de.ikunhome.dpdns.org:9443`, sign in as `admin` with the one-time password in `/etc/meshway/bootstrap.env`, and change it immediately. The previous Strato project databases remain untouched and are not automatically migrated. A local development server can be started with `go run ./cmd/meshwayd` and `MESHWAY_LISTEN=127.0.0.1:19444`; the default data path is `/var/lib/meshway` on Linux.
+After deployment, open the HTTPS URL configured by the server administrator, sign in as `admin` with the bootstrap password stored in `/etc/meshway/bootstrap.env`, and change it immediately. The control server address is not embedded in client builds: Android and Windows ask for it, while Linux accepts it with `meshway login --server URL` and stores it in the protected local profile. The previous Strato project databases remain untouched and are not automatically migrated. A local development server can be started with `go run ./cmd/meshwayd` and `MESHWAY_LISTEN=127.0.0.1:19444`; the default data path is `/var/lib/meshway` on Linux.
 
 ## Connect devices
 
-1. Sign in to Meshway and create a one-time client enrollment code.
+1. Sign in to your Meshway control server and create a one-time client enrollment code.
 2. Windows: build and publish in PowerShell:
 
 ```powershell
@@ -45,8 +45,8 @@ Copy-Item dist/meshway.exe dist/Meshway-Windows-x64/meshway.exe -Force
 
 `wintun.dll` and its license are included by the desktop project. Run Meshway as administrator, sign in, paste the code to enroll, select an approved online exit and connect.
 3. Android client only: install the built Meshway APK, sign in, enroll with a one-time client code, select an online exit, and accept Android's VPN permission prompt. Android devices cannot be deployed as exit nodes.
-4. Linux: run `meshway login --server https://de.ikunhome.dpdns.org:9443 --name USER`, then `meshway enroll --role client --name DEVICE`. It prompts for the one-time code without echoing it. Use `meshway nodes` to find an exit ID, then `sudo --preserve-env=HOME meshway connect --exit ID`. Ctrl+C disconnects.
-5. To share a Linux device as an exit, enroll it using `meshway enroll --role exit --name DEVICE --endpoint HOST:51900`. After an administrator approves it, run `sudo --preserve-env=HOME meshway exit run`. This only works when that endpoint is reachable over UDP.
+4. Linux: run `meshway login --server https://YOUR-CONTROL-SERVER --name USER`, then `meshway enroll --role client --name DEVICE`. It prompts for the one-time code without echoing it. Use `meshway nodes` to find an exit ID, then `sudo --preserve-env=HOME meshway connect --exit ID`. Ctrl+C disconnects.
+5. To share a Linux device as an exit, sign in to the web portal, choose **共享出口**, and enter the device's publicly reachable UDP address (`HOST:51900`). Run the downloaded script on Linux x86_64. It downloads the matching client binary from that control server, signs in interactively, registers the device with a 10-minute one-use key, and starts the exit agent. After an administrator approves it, clients can select it. Press Ctrl+C to stop; the script does not install a service or enable startup.
 
 There is no automatic client or exit-node startup. Select a node and confirm the public IPv4/IPv6 address on the target network before trusting the tunnel. Revoking a client removes its peer from the exit on the next control poll; if the control service is unreachable, an exit keeps its last peer set until the next successful poll or process stop.
 

@@ -11,7 +11,17 @@ import (
 )
 
 func TestNewHandlerServesWebAssetsAndAPI(t *testing.T) {
-	webDir := t.TempDir()
+	root := t.TempDir()
+	webDir := filepath.Join(root, "web")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(webDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "meshway"), []byte("meshway-linux-binary"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	for name, content := range map[string]string{
 		"index.html": "meshway-home",
 		"app.js":     "meshway-app",
@@ -29,10 +39,11 @@ func TestNewHandlerServesWebAssetsAndAPI(t *testing.T) {
 	handler := newHandler(webDir, api)
 
 	for path, want := range map[string]string{
-		"/":                 "meshway-home",
-		"/assets/app.js":    "meshway-app",
-		"/assets/style.css": "meshway-style",
-		"/api/v1/health":    "api-health",
+		"/":                              "meshway-home",
+		"/assets/app.js":                 "meshway-app",
+		"/assets/style.css":              "meshway-style",
+		"/downloads/meshway-linux-amd64": "meshway-linux-binary",
+		"/api/v1/health":                 "api-health",
 	} {
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))

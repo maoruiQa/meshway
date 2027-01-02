@@ -10,7 +10,7 @@
         <StackPanel x:Name="LoginPanel" MaxWidth="380" HorizontalAlignment="Center" VerticalAlignment="Center">
           <TextBlock Text="登录 Meshway" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,16" />
           <TextBlock Text="服务器 HTTPS 地址" />
-          <TextBox x:Name="ServerBox" Text="https://de.ikunhome.dpdns.org:9443" />
+          <TextBox x:Name="ServerBox" />
           <TextBlock Text="用户名" />
           <TextBox x:Name="UserBox" />
           <TextBlock Text="密码" />
