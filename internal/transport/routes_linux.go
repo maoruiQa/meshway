@@ -5,12 +5,15 @@ package transport
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
-func installRoutes(iface, address, address6, endpoint string) (func(), error) {
+func installRoutes(iface, address, address6, endpoint, controlServer string) (func(), error) {
 	if os.Geteuid() != 0 {
 		return nil, errors.New("starting a global Linux VPN requires root")
 	}
@@ -23,7 +26,7 @@ func installRoutes(iface, address, address6, endpoint string) (func(), error) {
 	if err := run("ip", "-6", "address", "replace", address6+"/128", "dev", iface); err != nil {
 		return nil, err
 	}
-	if err := run("ip", "link", "set", "dev", iface, "mtu", "1380"); err != nil {
+	if err := run("ip", "link", "set", "dev", iface, "mtu", strconv.Itoa(tunnelMTU)); err != nil {
 		return nil, err
 	}
 	if err := run("ip", "link", "set", "dev", iface, "up"); err != nil {
@@ -57,7 +60,23 @@ func installRoutes(iface, address, address6, endpoint string) (func(), error) {
 		cleanup()
 		return nil, fmt.Errorf("resolve exit endpoint: %w", err)
 	}
+	controlURL, err := url.Parse(controlServer)
+	if err != nil || controlURL.Hostname() == "" {
+		cleanup()
+		return nil, errors.New("invalid control server URL")
+	}
+	controlIPs, err := net.LookupIP(controlURL.Hostname())
+	if err != nil || len(controlIPs) == 0 {
+		cleanup()
+		return nil, errors.New("could not resolve control server")
+	}
+	ips = append(ips, controlIPs...)
+	seenIPs := map[string]bool{}
 	for _, ip := range ips {
+		if seenIPs[ip.String()] {
+			continue
+		}
+		seenIPs[ip.String()] = true
 		family := "-4"
 		if ip.To4() == nil {
 			family = "-6"

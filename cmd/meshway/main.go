@@ -82,7 +82,7 @@ func usage() {
 	fmt.Println("Meshway self-hosted VPN client")
 	fmt.Println("  meshway login --server https://vpn.example --name admin")
 	fmt.Println("  meshway enroll --role client --name laptop")
-	fmt.Println("  meshway enroll --role exit --name exit-pc --endpoint host:51900")
+	fmt.Println("  meshway enroll --role exit --name exit-pc --endpoint-host public-host")
 	fmt.Println("  meshway nodes")
 	fmt.Println("  meshway connect --exit NODE_ID")
 	fmt.Println("  meshway exit run")
@@ -192,14 +192,14 @@ func enroll(cfg profile, configPath string, args []string) {
 	flags := flag.NewFlagSet("enroll", flag.ExitOnError)
 	role := flags.String("role", "client", "client or exit")
 	name := flags.String("name", "", "device name")
-	endpoint := flags.String("endpoint", "", "public UDP endpoint for an exit node")
+	endpointHost := flags.String("endpoint-host", "", "public host or IP for an exit node (UDP port is server-configured)")
 	_ = flags.Parse(args)
 	requireLogin(cfg)
 	if *name == "" {
 		*name = readLine("Device name: ")
 	}
-	if *role == "exit" && *endpoint == "" {
-		*endpoint = readLine("Public UDP endpoint (host:port): ")
+	if *role == "exit" && *endpointHost == "" {
+		*endpointHost = readLine("Public exit host or IP (UDP port is set by the server): ")
 	}
 	key := strings.TrimSpace(os.Getenv("MESHWAY_ENROLLMENT_TOKEN"))
 	if key == "" {
@@ -213,7 +213,7 @@ func enroll(cfg profile, configPath string, args []string) {
 		Node        control.Node `json:"node"`
 		DeviceToken string       `json:"device_token"`
 	}
-	request := map[string]string{"token": key, "name": *name, "public_key": public, "endpoint": *endpoint}
+	request := map[string]string{"token": key, "name": *name, "public_key": public, "endpoint_host": *endpointHost}
 	if err := call(cfg.Server, "POST", "/api/v1/nodes/enroll", "", request, &result); err != nil {
 		fatal(err)
 	}
@@ -272,7 +272,7 @@ func connect(cfg profile, args []string) {
 	if result.Status != "selected" && result.Status != "connected" {
 		fatal(errors.New("server did not select the exit"))
 	}
-	tunnel, err := transport.Start(cfg.PrivateKey, result.Exit.PublicKey, result.Exit.Endpoint, result.ClientAddress, result.ClientAddress6)
+	tunnel, err := transport.Start(cfg.PrivateKey, result.Exit.PublicKey, result.Exit.Endpoint, cfg.Server, result.ClientAddress, result.ClientAddress6)
 	if err != nil {
 		fatal(err)
 	}

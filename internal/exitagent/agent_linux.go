@@ -67,8 +67,9 @@ func Run(ctx context.Context, server, token string, nodeID int64, privateKey, ad
 	client := &http.Client{Timeout: 12 * time.Second}
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	configuredPeers := map[string]bool{}
 	for {
-		if err := syncPeers(client, server, token, nodeID, engine); err != nil {
+		if err := syncPeers(client, server, token, nodeID, engine, configuredPeers); err != nil {
 			fmt.Fprintln(os.Stderr, "Meshway exit sync:", err)
 		}
 		if err := heartbeat(client, server, token, nodeID); err != nil {
@@ -146,7 +147,7 @@ func enableForwarding(iface, address, address6 string, nodeID int64) (func(), er
 	}, nil
 }
 
-func syncPeers(client *http.Client, server, token string, nodeID int64, engine *device.Device) error {
+func syncPeers(client *http.Client, server, token string, nodeID int64, engine *device.Device, configuredPeers map[string]bool) error {
 	request, err := http.NewRequest(http.MethodGet, server+"/api/v1/exit/peers?node_id="+strconv.FormatInt(nodeID, 10), nil)
 	if err != nil {
 		return err
@@ -159,7 +160,11 @@ func syncPeers(client *http.Client, server, token string, nodeID int64, engine *
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-			_ = engine.IpcSet("replace_peers=true\n\n")
+			if err := engine.IpcSet("replace_peers=true\n\n"); err == nil {
+				for key := range configuredPeers {
+					delete(configuredPeers, key)
+				}
+			}
 		}
 		return fmt.Errorf("control service returned %s", response.Status)
 	}
@@ -168,16 +173,39 @@ func syncPeers(client *http.Client, server, token string, nodeID int64, engine *
 		return err
 	}
 	var config strings.Builder
-	config.WriteString("replace_peers=true\n")
+	if configuredPeers == nil {
+		return errors.New("peer state is unavailable")
+	}
+	currentPeers := make(map[string]bool, len(peers))
 	for _, peer := range peers {
 		key, err := base64.StdEncoding.DecodeString(peer.PublicKey)
 		if err != nil || len(key) != 32 {
 			return errors.New("control service sent an invalid peer key")
 		}
-		fmt.Fprintf(&config, "public_key=%s\nallowed_ip=%s/32\nallowed_ip=%s/128\n", hex.EncodeToString(key), peer.Address, peer.Address6)
+		keyHex := hex.EncodeToString(key)
+		currentPeers[keyHex] = true
+		fmt.Fprintf(&config, "public_key=%s\n", keyHex)
+		if configuredPeers[keyHex] {
+			config.WriteString("update_only=true\nreplace_allowed_ips=true\n")
+		}
+		fmt.Fprintf(&config, "allowed_ip=%s/32\nallowed_ip=%s/128\n", peer.Address, peer.Address6)
+	}
+	for key := range configuredPeers {
+		if !currentPeers[key] {
+			fmt.Fprintf(&config, "public_key=%s\nremove=true\n", key)
+		}
 	}
 	config.WriteString("\n")
-	return engine.IpcSet(config.String())
+	if err := engine.IpcSet(config.String()); err != nil {
+		return err
+	}
+	for key := range configuredPeers {
+		delete(configuredPeers, key)
+	}
+	for key := range currentPeers {
+		configuredPeers[key] = true
+	}
+	return nil
 }
 
 func heartbeat(client *http.Client, server, token string, nodeID int64) error {

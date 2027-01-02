@@ -16,9 +16,11 @@ import (
 )
 
 type Tunnel struct {
-	device  *device.Device
-	cleanup func()
+	device    *device.Device
+	cleanup   func()
 }
+
+const tunnelMTU = 1280
 
 func NewKeyPair() (private, public string, err error) {
 	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -28,7 +30,7 @@ func NewKeyPair() (private, public string, err error) {
 	return base64.StdEncoding.EncodeToString(privateKey.Bytes()), base64.StdEncoding.EncodeToString(privateKey.PublicKey().Bytes()), nil
 }
 
-func Start(privateKey, peerKey, endpoint, address, address6 string) (*Tunnel, error) {
+func Start(privateKey, peerKey, endpoint, controlServer, address, address6 string) (*Tunnel, error) {
 	if endpoint == "" {
 		return nil, errors.New("exit endpoint is empty")
 	}
@@ -43,7 +45,7 @@ func Start(privateKey, peerKey, endpoint, address, address6 string) (*Tunnel, er
 	if _, _, err := net.SplitHostPort(endpoint); err != nil {
 		return nil, errors.New("exit endpoint must be host:port")
 	}
-	interfaceDevice, err := tun.CreateTUN("Meshway", 1420)
+	interfaceDevice, err := tun.CreateTUN("Meshway", tunnelMTU)
 	if err != nil {
 		return nil, fmt.Errorf("create Meshway tunnel interface: %w", err)
 	}
@@ -62,7 +64,7 @@ func Start(privateKey, peerKey, endpoint, address, address6 string) (*Tunnel, er
 		engine.Close()
 		return nil, fmt.Errorf("get tunnel interface name: %w", err)
 	}
-	cleanup, err := installRoutes(interfaceName, address, address6, endpoint)
+	cleanup, err := installRoutes(interfaceName, address, address6, endpoint, controlServer)
 	if err != nil {
 		engine.Close()
 		return nil, err

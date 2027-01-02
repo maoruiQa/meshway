@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -18,7 +20,7 @@ type defaultRoute struct {
 	InterfaceIndex int
 }
 
-func installRoutes(iface, address, address6, endpoint string) (func(), error) {
+func installRoutes(iface, address, address6, endpoint, controlServer string) (func(), error) {
 	if strings.ContainsAny(iface, "'\r\n") {
 		return nil, errors.New("invalid tunnel interface name")
 	}
@@ -86,7 +88,27 @@ func installRoutes(iface, address, address6, endpoint string) (func(), error) {
 		cleanup()
 		return nil, fmt.Errorf("resolve exit endpoint: %w", err)
 	}
+	controlURL, err := url.Parse(controlServer)
+	if err != nil || controlURL.Hostname() == "" {
+		cleanup()
+		return nil, errors.New("invalid control server URL")
+	}
+	controlPort := controlURL.Port()
+	if controlPort == "" {
+		controlPort = "443"
+	}
+	controlIPs, err := ResolveEndpoint(net.JoinHostPort(controlURL.Hostname(), controlPort))
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("resolve control server: %w", err)
+	}
+	ips = append(ips, controlIPs...)
+	seenIPs := map[string]bool{}
 	for _, ip := range ips {
+		if seenIPs[ip.String()] {
+			continue
+		}
+		seenIPs[ip.String()] = true
 		physical := physical4
 		if ip.To4() == nil {
 			physical = physical6

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"meshway/internal/transport"
 )
 
 func TestAuthRequiresTemporaryPasswordChangeAndAdminToggle(t *testing.T) {
@@ -48,6 +50,38 @@ func TestAuthRequiresTemporaryPasswordChangeAndAdminToggle(t *testing.T) {
 	requestJSON(t, client, server.URL, "/api/v1/auth/register", "", map[string]any{"name": "alice", "password": "correct-horse-2027"}, http.StatusCreated, nil)
 }
 
+func TestEnrollAppliesServerExitPort(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.BootstrapAdmin(); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := store.IssueEnrollmentKey(1, "exit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, publicKey, err := transport.NewKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(NewHTTPServerWithExitPort(store, nil, 52017).Handler())
+	defer server.Close()
+	body := map[string]string{"token": key, "name": "exit", "public_key": publicKey, "endpoint_host": "exit.example"}
+	response := requestJSON(t, server.Client(), server.URL, "/api/v1/nodes/enroll", "", body, http.StatusCreated, nil)
+	var result struct {
+		Node Node `json:"node"`
+	}
+	if err := json.Unmarshal(response, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Node.Endpoint != "exit.example:52017" {
+		t.Fatalf("server did not apply its configured exit port: %q", result.Node.Endpoint)
+	}
+}
+
 func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
 	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {
@@ -57,11 +91,26 @@ func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
 	if _, err := store.BootstrapAdmin(); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(NewHTTPServer(store, nil).Handler())
+	server := httptest.NewServer(NewHTTPServerWithExitPort(store, nil, 52017).Handler())
 	defer server.Close()
 	client := server.Client()
 
-	requestJSON(t, client, server.URL, "/api/v1/exit-script", "", map[string]string{"server_url": "https://vpn.example", "endpoint": "vpn.example:51900"}, http.StatusUnauthorized, nil)
+	configResponse, err := client.Get(server.URL + "/api/v1/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		ExitUDPPort int `json:"exit_udp_port"`
+	}
+	if err := json.NewDecoder(configResponse.Body).Decode(&config); err != nil {
+		configResponse.Body.Close()
+		t.Fatal(err)
+	}
+	configResponse.Body.Close()
+	if configResponse.StatusCode != http.StatusOK || config.ExitUDPPort != 52017 {
+		t.Fatalf("unexpected server config: status=%d port=%d", configResponse.StatusCode, config.ExitUDPPort)
+	}
+	requestJSON(t, client, server.URL, "/api/v1/exit-script", "", map[string]string{"server_url": "https://vpn.example", "endpoint_host": "vpn.example"}, http.StatusUnauthorized, nil)
 	login := requestJSON(t, client, server.URL, "/api/v1/auth/login", "", map[string]string{"name": "admin", "password": "admin"}, http.StatusOK, nil)
 	var auth struct {
 		Token string `json:"access_token"`
@@ -74,10 +123,10 @@ func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
 	if err := json.Unmarshal(login, &auth); err != nil {
 		t.Fatal(err)
 	}
-	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "http://vpn.example", "endpoint": "vpn.example:51900"}, http.StatusBadRequest, nil)
-	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "https://vpn.example", "endpoint": "vpn.example:65536"}, http.StatusBadRequest, nil)
+	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "http://vpn.example", "endpoint_host": "vpn.example"}, http.StatusBadRequest, nil)
+	requestJSON(t, client, server.URL, "/api/v1/exit-script", auth.Token, map[string]string{"server_url": "https://vpn.example", "endpoint_host": "invalid host"}, http.StatusBadRequest, nil)
 
-	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/exit-script", strings.NewReader(`{"server_url":"https://vpn.example","endpoint":"vpn.example:51900"}`))
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/exit-script", strings.NewReader("{\"server_url\":\"https://vpn.example\",\"endpoint_host\":\"vpn.example\"}"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +144,7 @@ func TestExitScriptRequiresAuthAndGeneratesScopedDownload(t *testing.T) {
 	if _, err := script.ReadFrom(response.Body); err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"server='https://vpn.example'", "endpoint='vpn.example:51900'", "enrollment_token='", "downloads/meshway-linux-amd64", "meshway exit run", "Press Ctrl+C", "administrator must approve"} {
+	for _, expected := range []string{"server='https://vpn.example'", "endpoint_host='vpn.example'", "enroll --role exit", "enrollment_token='", "downloads/meshway-linux-amd64", "meshway exit run", "Press Ctrl+C", "administrator must approve"} {
 		if !strings.Contains(script.String(), expected) {
 			t.Errorf("generated script does not contain %q", expected)
 		}

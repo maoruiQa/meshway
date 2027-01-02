@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +25,12 @@ func main() {
 	if _, err := store.BootstrapAdminWithPassword(env("MESHWAY_BOOTSTRAP_PASSWORD", "admin")); err != nil {
 		log.Fatal("bootstrap administrator")
 	}
-	api := control.NewHTTPServer(store, nil)
+	exitPortText := env("MESHWAY_EXIT_PORT", "51901")
+	exitPort, err := strconv.Atoi(exitPortText)
+	if err != nil || exitPort < 1 || exitPort > 65535 {
+		log.Fatal("MESHWAY_EXIT_PORT must be between 1 and 65535")
+	}
+	api := control.NewHTTPServerWithExitPort(store, nil, exitPort)
 	server := &http.Server{Addr: env("MESHWAY_LISTEN", "127.0.0.1:19444"), Handler: newHandler(env("MESHWAY_WEB_DIR", filepath.Join(filepath.Dir(os.Args[0]), "web")), api.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Printf("Meshway API listening on %s", server.Addr)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {

@@ -10,6 +10,7 @@ Group=meshway
 Environment=MESHWAY_STATE=/var/lib/meshway
 Environment=MESHWAY_WEB_DIR=/opt/meshway/web
 Environment=MESHWAY_LISTEN=127.0.0.1:19444
+Environment=MESHWAY_EXIT_PORT=51901
 EnvironmentFile=-/etc/meshway/bootstrap.env
 ExecStart=/opt/meshway/bin/meshwayd
 Restart=on-failure

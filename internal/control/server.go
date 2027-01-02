@@ -22,16 +22,27 @@ type RouteSelector func(client Node, exit Node) error
 type HTTPServer struct {
 	store       *Store
 	selectRoute RouteSelector
+	exitPort    int
 }
 
 func NewHTTPServer(store *Store, selectRoute RouteSelector) *HTTPServer {
-	return &HTTPServer{store: store, selectRoute: selectRoute}
+	return NewHTTPServerWithExitPort(store, selectRoute, 51901)
+}
+
+func NewHTTPServerWithExitPort(store *Store, selectRoute RouteSelector, exitPort int) *HTTPServer {
+	if exitPort < 1 || exitPort > 65535 {
+		panic("exit UDP port must be between 1 and 65535")
+	}
+	return &HTTPServer{store: store, selectRoute: selectRoute, exitPort: exitPort}
 }
 
 func (s *HTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "product": "Meshway"})
+	})
+	mux.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]int{"exit_udp_port": s.exitPort})
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/register", s.register)
@@ -56,8 +67,8 @@ func (s *HTTPServer) Handler() http.Handler {
 
 func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		ServerURL string `json:"server_url"`
-		Endpoint  string `json:"endpoint"`
+		ServerURL    string `json:"server_url"`
+		EndpointHost string `json:"endpoint_host"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -67,14 +78,8 @@ func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "server_url must be an HTTPS origin")
 		return
 	}
-	host, portText, err := net.SplitHostPort(input.Endpoint)
-	if err != nil || !validEndpointHost(host) {
-		writeError(w, http.StatusBadRequest, "endpoint must be a reachable UDP host:port")
-		return
-	}
-	port, portErr := strconv.Atoi(portText)
-	if portErr != nil || port < 1 || port > 65535 {
-		writeError(w, http.StatusBadRequest, "endpoint must include a valid UDP port")
+	if !validEndpointHost(input.EndpointHost) {
+		writeError(w, http.StatusBadRequest, "endpoint_host must be a reachable host or IP address")
 		return
 	}
 	user := currentUser(r)
@@ -83,7 +88,7 @@ func (s *HTTPServer) exitScript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not issue exit enrollment key")
 		return
 	}
-	script := generatedExitScript(strings.TrimRight(input.ServerURL, "/"), input.Endpoint, key)
+	script := generatedExitScript(strings.TrimRight(input.ServerURL, "/"), input.EndpointHost, key)
 	w.Header().Set("Content-Type", "application/x-sh; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="meshway-exit-linux.sh"`)
 	w.Header().Set("Cache-Control", "no-store")
@@ -97,7 +102,7 @@ set -euo pipefail
 umask 077
 
 server=%s
-endpoint=%s
+endpoint_host=%s
 enrollment_token=%s
 name="$(hostname)"
 tmp="$(mktemp)"
@@ -116,7 +121,7 @@ rm -f "$tmp"
 trap - EXIT
 
 /usr/local/bin/meshway login --server "$server"
-MESHWAY_ENROLLMENT_TOKEN="$enrollment_token" /usr/local/bin/meshway enroll --role exit --name "$name" --endpoint "$endpoint"
+MESHWAY_ENROLLMENT_TOKEN="$enrollment_token" /usr/local/bin/meshway enroll --role exit --name "$name" --endpoint-host "$endpoint_host"
 unset enrollment_token
 echo 'Exit node registered. An administrator must approve it before client use.'
 echo 'Starting the exit node now. Press Ctrl+C to stop; no startup service is installed.'
@@ -294,15 +299,23 @@ func (s *HTTPServer) issueKey(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) enroll(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Token     string `json:"token"`
-		Name      string `json:"name"`
-		PublicKey string `json:"public_key"`
-		Endpoint  string `json:"endpoint"`
+		Token        string `json:"token"`
+		Name         string `json:"name"`
+		PublicKey    string `json:"public_key"`
+		EndpointHost string `json:"endpoint_host"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	node, deviceToken, err := s.store.Enroll(input.Token, input.Name, input.PublicKey, input.Endpoint)
+	endpoint := ""
+	if input.EndpointHost != "" {
+		if !validEndpointHost(input.EndpointHost) {
+			writeError(w, http.StatusBadRequest, "endpoint_host must be a reachable host or IP address")
+			return
+		}
+		endpoint = net.JoinHostPort(input.EndpointHost, strconv.Itoa(s.exitPort))
+	}
+	node, deviceToken, err := s.store.Enroll(input.Token, input.Name, input.PublicKey, endpoint)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return

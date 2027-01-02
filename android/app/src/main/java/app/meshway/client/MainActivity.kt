@@ -154,7 +154,7 @@ class MainActivity : Activity() {
             try {
                 val keys = KeyPair()
                 val result = request(base, "POST", "/api/v1/nodes/enroll", null,
-                    JSONObject().put("token", code).put("name", android.os.Build.MODEL).put("public_key", keys.publicKey.toBase64()).put("endpoint", ""))
+                    JSONObject().put("token", code).put("name", android.os.Build.MODEL).put("public_key", keys.publicKey.toBase64()).put("endpoint_host", ""))
                 val node = result.getJSONObject("node")
                 prefs.edit().putLong("node_id", node.getLong("id")).putString("node_name", node.getString("name"))
                     .putString("address", node.getString("address")).putString("address6", node.getString("address6"))
@@ -203,7 +203,7 @@ class MainActivity : Activity() {
                 val config = Config.Builder().setInterface(Interface.Builder()
                     .parsePrivateKey(secretPref("private_key"))
                     .parseAddresses(result.getString("client_address") + "/32, " + result.getString("client_address6") + "/128")
-                    .parseDnsServers("1.1.1.1, 2606:4700:4700::1111").setMtu(1380).build())
+                    .parseDnsServers("1.1.1.1, 2606:4700:4700::1111").setMtu(1280).build())
                     .addPeer(Peer.Builder().parsePublicKey(exit.getString("public_key"))
                         .parseAllowedIPs("0.0.0.0/0, ::/0").parseEndpoint(exit.getString("endpoint"))
                         .setPersistentKeepalive(25).build()).build()

@@ -27,8 +27,10 @@ if ss -Hlnpt | grep -E '(^|:)19444[[:space:]]' && ! systemctl is-active --quiet 
     echo 'TCP port 19444 is occupied by a service other than the previous Meshway/Strato deployment.' >&2
     exit 1
 fi
-if ss -Hlnup | grep -E '(^|:)51900[[:space:]]'; then
-    echo 'UDP port 51900 is occupied; no service was changed.' >&2
+exit_port=$(sed -n 's/^Environment=MESHWAY_EXIT_PORT=//p' deploy/meshway-control.service | tail -n 1)
+[[ $exit_port =~ ^[0-9]+$ ]] && (( exit_port >= 1 && exit_port <= 65535 )) || { echo 'Invalid MESHWAY_EXIT_PORT in the service unit.' >&2; exit 1; }
+if ss -Hlnup | grep -E "(^|:)$exit_port[[:space:]]"; then
+    echo "UDP port $exit_port is occupied; no service was changed." >&2
     exit 1
 fi
 
@@ -91,6 +93,6 @@ if [[ $healthy != 1 ]]; then
     exit 1
 fi
 curl --fail --silent --show-error --resolve "$host:9443:127.0.0.1" "$health_url"
-printf '\nMeshway control is installed. UDP 51900 must be allowed by the provider firewall before exit nodes can be reached.\n'
+printf '\nMeshway control is installed. UDP %s must be allowed by the provider firewall before exit nodes can be reached.\n' "$exit_port"
 printf 'The pre-existing tailscaled service was not modified.\n'
 systemctl --no-pager --full status meshway-control.service meshway-web.service

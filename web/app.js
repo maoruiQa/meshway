@@ -68,13 +68,17 @@ async function issue(role) {
 }
 
 async function downloadExitScript() {
-  const endpoint = window.prompt("出口节点公网 UDP 地址（主机:端口）", "");
-  if (!endpoint) return;
+  let config;
+  try {
+    config = await api("/config");
+  } catch (error) { notice(error.message, true); return; }
+  const endpointHost = window.prompt("出口节点公网主机或 IP（UDP 端口由服务器设置为 " + config.exit_udp_port + "）", "");
+  if (!endpointHost) return;
   try {
     const response = await fetch("/api/v1/exit-script", {
       method:"POST",
       headers:{"Content-Type":"application/json", Authorization:"Bearer " + token},
-      body:JSON.stringify({server_url:window.location.origin, endpoint:endpoint.trim()})
+      body:JSON.stringify({server_url:window.location.origin, endpoint_host:endpointHost.trim()})
     });
     if (!response.ok) {
       const detail = await response.json().catch(() => ({}));
@@ -86,7 +90,7 @@ async function downloadExitScript() {
     link.download = "meshway-exit-linux.sh";
     link.click();
     URL.revokeObjectURL(link.href);
-    notice("出口脚本已下载；其中授权码 10 分钟有效且只能注册一次，请勿转发脚本。");
+    notice("出口脚本已下载；服务器 UDP 端口 " + config.exit_udp_port + "，授权码 10 分钟有效且只能注册一次，请勿转发脚本。");
   } catch (error) { notice(error.message, true); }
 }
 
